@@ -1,0 +1,206 @@
+package io.paper.reader;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
+import android.util.TypedValue;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.util.ArrayList;
+import java.util.Arrays;
+
+final class ReaderPage extends FrameLayout {
+    interface Actions {
+        void step(int direction);
+        void position(int paragraph, int offset);
+        void showComments(int index);
+        void changes(Rect area, boolean turnedPage);
+    }
+
+    private final Actions actions;
+    private final View paper;
+    private final FrameLayout markers;
+    private final TextPaint paint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
+    private final ArrayList<Integer> pages = new ArrayList<>();
+    private final int pad, gutter;
+    private String text = "";
+    private int[] starts = new int[0];
+    private StaticLayout layout;
+    private JSONArray groups = new JSONArray();
+    private int page, anchor, stateVersion;
+
+    ReaderPage(Context context, int fontSize, Actions actions) {
+        super(context);
+        this.actions = actions;
+        pad = dp(19);
+        gutter = dp(56);
+        paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSize, getResources().getDisplayMetrics()));
+        paint.setTypeface(Typeface.SERIF);
+        paint.setColor(Color.BLACK);
+        paper = new View(context) {
+            @Override protected void onDraw(Canvas canvas) {
+                if (layout == null) return;
+                int top = layout.getLineTop(pages.get(page));
+                int bottom = layout.getLineTop(endLine());
+                canvas.save();
+                canvas.clipRect(pad, pad, getWidth() - gutter, Math.min(getHeight() - pad, pad + bottom - top));
+                canvas.translate(pad, pad - top);
+                layout.draw(canvas);
+                canvas.restore();
+            }
+        };
+        paper.setOnTouchListener(new OnTouchListener() {
+            float x, y;
+            @Override public boolean onTouch(View target, MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    x = event.getX();
+                    y = event.getY();
+                    return true;
+                }
+                if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                    float distance = event.getX() - x;
+                    if (Math.abs(distance) >= dp(36)) actions.step(distance < 0 ? 1 : -1);
+                    else if (Math.abs(event.getY() - y) < dp(26)) {
+                        target.performClick();
+                        actions.step(x < getWidth() / 3f ? -1 : 1);
+                    }
+                }
+                return true;
+            }
+        });
+        paper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        addView(paper, new LayoutParams(-1, -1));
+        markers = new FrameLayout(context);
+        addView(markers, new LayoutParams(-1, -1));
+    }
+
+    private int dp(int dp) {
+        return Math.round(dp * getResources().getDisplayMetrics().density);
+    }
+
+    void content(JSONArray paragraphs, int paragraph, int offset, boolean end, boolean turnedPage) {
+        StringBuilder value = new StringBuilder();
+        starts = new int[paragraphs.length()];
+        for (int i = 0; i < starts.length; i++) {
+            if (i > 0) value.append("\n\n");
+            starts[i] = value.length();
+            value.append("　　").append(paragraphs.optString(i));
+        }
+        text = value.toString();
+        int index = Math.max(0, Math.min(paragraph, starts.length - 1));
+        int start = starts[index];
+        int limit = index + 1 < starts.length ? starts[index + 1] : text.length();
+        anchor = end ? text.length() - 1 : start + Math.min(offset, limit - start - 1);
+        groups = new JSONArray();
+        paginate(turnedPage);
+    }
+
+    @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        paginate(false);
+    }
+
+    private void paginate(boolean turnedPage) {
+        int width = getWidth() - pad - gutter;
+        int height = getHeight() - pad * 2;
+        if (width < dp(40) || height < dp(50) || text.isEmpty()) return;
+        layout = StaticLayout.Builder.obtain(text, 0, text.length(), paint, width)
+                .setIncludePad(false).setLineSpacing(0, 1.28f)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
+        pages.clear();
+        for (int line = 0; line < layout.getLineCount(); ) {
+            pages.add(line);
+            int next = line + 1;
+            while (next < layout.getLineCount()
+                    && layout.getLineTop(next + 1) - layout.getLineTop(line) <= height) next++;
+            line = next;
+        }
+        int target = layout.getLineForOffset(anchor);
+        page = 0;
+        while (page + 1 < pages.size() && pages.get(page + 1) <= target) page++;
+        render(turnedPage);
+    }
+
+    private int endLine() {
+        return page + 1 < pages.size() ? pages.get(page + 1) : layout.getLineCount();
+    }
+
+    boolean turn(int direction) {
+        int next = page + direction;
+        if (layout == null || next < 0 || next >= pages.size()) return false;
+        page = next;
+        render(true);
+        return true;
+    }
+
+    String label() {
+        return pages.isEmpty() ? "" : (page + 1) + " / " + pages.size();
+    }
+
+    private void render(boolean turnedPage) {
+        anchor = layout.getLineStart(pages.get(page));
+        int paragraph = Arrays.binarySearch(starts, anchor);
+        if (paragraph < 0) paragraph = Math.max(0, -paragraph - 2);
+        int end = endLine();
+        int textEnd = end == layout.getLineCount() ? text.length() : layout.getLineStart(end);
+        paper.setContentDescription(text.substring(anchor, textEnd).trim());
+        paper.invalidate();
+        renderMarkers();
+        actions.position(paragraph, anchor - starts[paragraph]);
+        actions.changes(new Rect(0, 0, getWidth(), getHeight()), turnedPage);
+    }
+
+    void comments(JSONArray groups) {
+        this.groups = groups;
+        renderMarkers();
+        actions.changes(new Rect(Math.max(0, getWidth() - gutter), 0, getWidth(), getHeight()), false);
+    }
+
+    private void renderMarkers() {
+        int version = ++stateVersion;
+        post(() -> {
+            if (stateVersion != version) return;
+            markers.removeAllViews();
+            if (layout == null) return;
+            int firstLine = pages.get(page), endLine = endLine();
+            int top = layout.getLineTop(firstLine);
+            for (int i = 0; i < groups.length(); i++) {
+                JSONObject group = groups.optJSONObject(i);
+                if (group == null || group.optInt("count") <= 0) continue;
+                int index = group.optInt("paragraph", -1);
+                if (index < 0 || index >= starts.length) continue;
+                int line = layout.getLineForOffset(starts[index]);
+                if (line < firstLine || line >= endLine) continue;
+                TextView bubble = new TextView(getContext());
+                int count = group.optInt("count");
+                bubble.setText(count > 99 ? "99+" : Integer.toString(count));
+                bubble.setTextColor(Color.BLACK);
+                bubble.setTextSize(13);
+                bubble.setGravity(android.view.Gravity.CENTER);
+                bubble.setContentDescription("第 " + (index + 1) + " 段，" + count + " 条段评");
+                GradientDrawable shape = new GradientDrawable();
+                shape.setColor(Color.WHITE);
+                shape.setStroke(dp(1), Color.BLACK);
+                shape.setCornerRadius(dp(5));
+                bubble.setBackground(shape);
+                int height = Math.min(dp(30), layout.getLineTop(line + 1) - layout.getLineTop(line));
+                LayoutParams placement = new LayoutParams(dp(39), height);
+                placement.leftMargin = getWidth() - gutter + dp(7);
+                placement.topMargin = pad + layout.getLineTop(line) - top;
+                markers.addView(bubble, placement);
+                bubble.setOnClickListener(v -> actions.showComments(index));
+                bubble.setFocusable(true);
+            }
+        });
+    }
+}

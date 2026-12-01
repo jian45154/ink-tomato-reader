@@ -1,0 +1,95 @@
+package io.paper.reader;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
+
+final class Library extends SQLiteOpenHelper {
+    Library(Context context) {
+        super(context, "paper.db", null, 1);
+        setWriteAheadLoggingEnabled(true);
+    }
+
+    @Override public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE entries (kind TEXT NOT NULL, book TEXT NOT NULL, chapter TEXT NOT NULL,"
+                + " payload TEXT NOT NULL, PRIMARY KEY(kind, book, chapter))");
+    }
+
+    @Override public void onUpgrade(SQLiteDatabase db, int from, int to) {
+        throw new IllegalStateException("未定义数据库迁移：" + from + " → " + to);
+    }
+
+    String read(String kind, String book, String chapter) {
+        try (Cursor cursor = getReadableDatabase().query("entries", new String[]{"payload"},
+                "kind=? AND book=? AND chapter=?", new String[]{kind, book, chapter}, null, null, null)) {
+            return cursor.moveToFirst() ? cursor.getString(0) : null;
+        }
+    }
+
+    JSONObject object(String kind, String book, String chapter) throws JSONException {
+        String value = read(kind, book, chapter);
+        return value == null ? null : new JSONObject(value);
+    }
+
+    Set<String> savedChapters(String book) {
+        Set<String> result = new HashSet<>();
+        try (Cursor cursor = getReadableDatabase().query("entries", new String[]{"chapter"},
+                "kind='body' AND book=?", new String[]{book}, null, null, null)) {
+            while (cursor.moveToNext()) result.add(cursor.getString(0));
+        }
+        return result;
+    }
+
+    JSONArray array(String kind, String book, String chapter) throws JSONException {
+        String value = read(kind, book, chapter);
+        return value == null ? new JSONArray() : new JSONArray(value);
+    }
+
+    void put(String kind, String book, String chapter, String payload) throws IOException {
+        if (payload.getBytes(StandardCharsets.UTF_8).length > 1_500_000) throw new IOException("单条数据过大，无法保存到本地");
+        ContentValues values = new ContentValues();
+        values.put("kind", kind);
+        values.put("book", book);
+        values.put("chapter", chapter);
+        values.put("payload", payload);
+        if (getWritableDatabase().insertWithOnConflict("entries", null, values, SQLiteDatabase.CONFLICT_REPLACE) < 0) {
+            throw new IllegalStateException("本地写入失败");
+        }
+    }
+
+    void saveChapter(JSONObject book, String chapter, JSONObject body) throws IOException, JSONException {
+        String id = book.getString("id");
+        JSONObject localBook = Data.object("id", id, "title", book.getString("title"), "author", Data.value(book, "author"));
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            put("body", id, chapter, body.toString());
+            put("download", id, "", localBook.toString());
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    void clearShelf() {
+        getWritableDatabase().delete("entries", "kind=?", new String[]{"shelf"});
+    }
+
+    JSONArray downloadedBooks() throws JSONException {
+        JSONArray result = new JSONArray();
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT payload FROM entries WHERE kind='download' ORDER BY rowid DESC", null)) {
+            while (cursor.moveToNext()) result.put(new JSONObject(cursor.getString(0)));
+        }
+        return result;
+    }
+}

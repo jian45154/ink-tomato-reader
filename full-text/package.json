@@ -1,0 +1,11 @@
+{
+  "name": "paper-reader-full-text",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "buffer": "6.0.3",
+    "esbuild": "0.25.12",
+    "openfanqie": "0.1.0"
+  }
+}
