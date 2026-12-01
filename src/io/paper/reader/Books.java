@@ -216,10 +216,45 @@ final class Books {
         return result;
     }
 
+    void warmComments(String book, String chapter, JSONObject body, JSONObject metadata, int[] paragraphs) {
+        if (metadata == null || !metadata.has("itemVersion") || paragraphs == null) return;
+        JSONArray groups = metadata.optJSONArray("groups");
+        if (groups == null) return;
+        int warmed = 0;
+        for (int paragraph : paragraphs) {
+            for (int g = 0; g < groups.length(); g++) {
+                JSONObject group = groups.optJSONObject(g);
+                if (group == null || group.optInt("paragraph") != paragraph) continue;
+                try {
+                    commentPage(book, chapter, body, metadata, group, "", false);
+                    if (++warmed >= 4) return;
+                } catch (Exception offline) {
+                    // Pre-caching must never interrupt reading.
+                }
+                break;
+            }
+        }
+    }
+
     private static int integer(JSONObject object, String field) throws Exception {
         Object value = object.get(field);
         if (!(value instanceof Integer) || (Integer) value < 0) throw new IOException("段评字段无效：" + field);
         return (Integer) value;
+    }
+
+    JSONObject chapterComments(String book, String chapter, String cursor) throws Exception {
+        if (SAMPLE.equals(book)) {
+            return Data.object("items", new JSONArray(), "nextCursor", "", "total", 0);
+        }
+        if (cursor.isEmpty()) {
+            try {
+                JSONObject stored = library.object("chapter-comments", book, chapter);
+                if (stored != null) return stored;
+            } catch (org.json.JSONException legacy) {
+                // Older builds stored a bare array; ignore it and fetch live.
+            }
+        }
+        return builtIn.chapterComments(book, chapter, cursor);
     }
 
     JSONArray downloadable(String book, JSONArray chapters, FullTextSource fullText) throws Exception {
@@ -260,10 +295,35 @@ final class Books {
                 if (comments.has("itemVersion")) {
                     JSONArray groups = comments.getJSONArray("groups");
                     for (int g = 0; g < groups.length(); g++) {
-                        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("下载已停止");
-                        commentPage(id, chapter, body, comments, groups.getJSONObject(g), "", true);
+                        JSONObject group = groups.getJSONObject(g);
+                        String cursor = "";
+                        for (int pageIndex = 0; pageIndex < 20; pageIndex++) {
+                            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("下载已停止");
+                            JSONObject page = commentPage(id, chapter, body, comments, group, cursor, true);
+                            String next = Data.value(page, "nextCursor");
+                            if (next.isEmpty() || next.equals(cursor)) break;
+                            cursor = next;
+                        }
                     }
                 }
+                JSONArray discussion = new JSONArray();
+                try {
+                    String cursor = "";
+                    for (int pageIndex = 0; pageIndex < 20; pageIndex++) {
+                        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("下载已停止");
+                        JSONObject page = chapterComments(id, chapter, cursor);
+                        JSONArray items = page.optJSONArray("items");
+                        for (int c = 0; c < items.length(); c++) discussion.put(items.getJSONObject(c));
+                        String next = Data.value(page, "nextCursor");
+                        if (next.isEmpty() || next.equals(cursor)) break;
+                        cursor = next;
+                    }
+                } catch (IOException unavailable) {
+                    if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw unavailable;
+                    // Some books have no chapter discussion area; keep the text and paragraph comments.
+                }
+                library.put("chapter-comments", id, chapter,
+                        Data.object("items", discussion, "total", discussion.length()).toString());
             }
             progress.update(++completed, end - first);
         }

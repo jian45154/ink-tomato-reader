@@ -24,6 +24,7 @@ final class ReaderPage extends FrameLayout {
         void step(int direction);
         void position(int paragraph, int offset);
         void showComments(int index);
+        void toggleChrome();
         void changes(Rect area, boolean turnedPage);
     }
 
@@ -39,14 +40,14 @@ final class ReaderPage extends FrameLayout {
     private JSONArray groups = new JSONArray();
     private int page, anchor, stateVersion;
 
-    ReaderPage(Context context, int fontSize, Actions actions) {
+    ReaderPage(Context context, int fontSize, boolean bold, int contrast, Actions actions) {
         super(context);
         this.actions = actions;
         pad = dp(19);
         gutter = dp(56);
         paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSize, getResources().getDisplayMetrics()));
-        paint.setTypeface(Typeface.SERIF);
-        paint.setColor(Color.BLACK);
+        paint.setTypeface(Typeface.create(Typeface.SERIF, bold ? Typeface.BOLD : Typeface.NORMAL));
+        paint.setColor(contrast == 1 ? Color.BLACK : Color.rgb(34, 34, 34));
         paper = new View(context) {
             @Override protected void onDraw(Canvas canvas) {
                 if (layout == null) return;
@@ -69,10 +70,12 @@ final class ReaderPage extends FrameLayout {
                 }
                 if (event.getActionMasked() == MotionEvent.ACTION_UP) {
                     float distance = event.getX() - x;
-                    if (Math.abs(distance) >= dp(36)) actions.step(distance < 0 ? 1 : -1);
-                    else if (Math.abs(event.getY() - y) < dp(26)) {
-                        target.performClick();
-                        actions.step(x < getWidth() / 3f ? -1 : 1);
+                    if (Math.abs(distance) >= dp(36) || Math.abs(event.getY() - y) >= dp(26)) {
+                        actions.step(distance < 0 ? 1 : -1);
+                    } else if (x >= getWidth() / 3f && x <= getWidth() * 2f / 3f) {
+                        actions.toggleChrome();
+                    } else {
+                        actions.step(x < getWidth() / 2f ? -1 : 1);
                     }
                 }
                 return true;
@@ -145,6 +148,32 @@ final class ReaderPage extends FrameLayout {
 
     String label() {
         return pages.isEmpty() ? "" : (page + 1) + " / " + pages.size();
+    }
+
+    int[] visibleParagraphs() {
+        return paragraphsOn(page);
+    }
+
+    int[] nextPageParagraphs() {
+        return page + 1 < pages.size() ? paragraphsOn(page + 1) : new int[0];
+    }
+
+    private int[] paragraphsOn(int targetPage) {
+        if (layout == null || targetPage < 0 || targetPage >= pages.size()) return new int[0];
+        int first = pages.get(targetPage);
+        int last = targetPage + 1 < pages.size() ? pages.get(targetPage + 1) : layout.getLineCount();
+        java.util.ArrayList<Integer> result = new ArrayList<>();
+        for (int i = 0; i < groups.length(); i++) {
+            JSONObject group = groups.optJSONObject(i);
+            if (group == null || group.optInt("count") <= 0) continue;
+            int paragraph = group.optInt("paragraph", -1);
+            if (paragraph < 0 || paragraph >= starts.length) continue;
+            int line = layout.getLineForOffset(starts[paragraph]);
+            if (line >= first && line < last) result.add(paragraph);
+        }
+        int[] positions = new int[result.size()];
+        for (int i = 0; i < positions.length; i++) positions[i] = result.get(i);
+        return positions;
     }
 
     private void render(boolean turnedPage) {

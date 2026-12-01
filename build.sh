@@ -12,7 +12,7 @@ out="$PWD/build"
 mkdir -p "$out"
 work="$(mktemp -d "$out/.work.XXXXXX")"
 trap 'rm -r -- "$work"' EXIT
-mkdir -p "$work/classes" "$work/dex" "$work/assets"
+mkdir -p "$work/classes" "$work/dex" "$work/assets" "$work/gen"
 cp -R assets/. "$work/assets/"
 npm --prefix full-text ci --ignore-scripts --no-audit --no-fund
 node full-text/build.mjs "$work/assets/full-text.js"
@@ -41,8 +41,8 @@ build_native arm64-v8a aarch64-linux-android
 build_native armeabi-v7a armv7a-linux-androideabi
 build_native x86_64 x86_64-linux-android
 "$tools/aapt2" compile --dir res -o "$work/resources.zip"
-"$tools/aapt2" link -I "$platform" -A "$work/assets" --manifest AndroidManifest.xml -o "$work/resources.apk" "$work/resources.zip"
-mapfile -t sources < <(find src -name '*.java' | sort)
+"$tools/aapt2" link -I "$platform" -A "$work/assets" --manifest AndroidManifest.xml --java "$work/gen" -o "$work/resources.apk" "$work/resources.zip"
+mapfile -t sources < <(find src "$work/gen" -name '*.java' | sort)
 "${jdk}javac" --release 8 -encoding UTF-8 -classpath "$platform" -d "$work/classes" "${sources[@]}"
 "${jdk}jar" cf "$work/classes.jar" -C "$work/classes" .
 "$tools/d8" --min-api 28 --lib "$platform" --output "$work/dex" "$work/classes.jar"

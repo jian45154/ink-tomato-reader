@@ -45,6 +45,12 @@ final class Fanqie {
         }
     }
 
+    static final class LoginRequired extends IOException {
+        LoginRequired(String message) {
+            super(message);
+        }
+    }
+
     static final class Login {
         final CookieManager cookies;
         final String token;
@@ -81,7 +87,7 @@ final class Fanqie {
         JSONObject json = Web.json(Web.success(request(path, cookies, payload)));
         int code = json.optInt("code", Integer.MIN_VALUE);
         if (code != 0 && (code == -1 || code == 101108 || json.optString("message").contains("登录"))) {
-            throw new IOException("请重新扫码连接番茄");
+            throw new LoginRequired("请重新扫码连接番茄");
         }
         if (code != 0) throw new IOException("番茄接口未成功（" + code + "）");
         return json.get("data");
@@ -159,6 +165,7 @@ final class Fanqie {
             c.setMaxAge(expiry < 0 ? -1 : remaining);
             cookies.getCookieStore().add(ORIGIN, c);
         }
+        if (!hasSession(cookies)) throw new LoginRequired("番茄登录已失效，请重新扫码");
         return cookies;
     }
 
@@ -203,6 +210,22 @@ final class Fanqie {
         return books;
     }
 
+    boolean valid(String session) throws Exception {
+        CookieManager cookies = restore(session);
+        return data(PROGRESS, cookies, null) instanceof JSONArray;
+    }
+
+    void updateProgress(String session, JSONObject row) throws Exception {
+        CookieManager cookies = restore(session);
+        data("/api/reader/book/update_progress", cookies, Data.object(
+                "book_id", Data.value(row, "book_id"),
+                "item_id", Data.value(row, "item_id"),
+                "read_progress", row.optInt("read_progress"),
+                "index", row.optInt("index"),
+                "read_timestamp", String.valueOf(System.currentTimeMillis() / 1000),
+                "genre_type", 0));
+    }
+
     private Map<String, JSONObject> byId(JSONArray rows) throws Exception {
         Map<String, JSONObject> indexed = new LinkedHashMap<>();
         for (int i = 0; i < rows.length(); i++) {
@@ -221,7 +244,8 @@ final class Fanqie {
             for (int c = 0; c < volume.length(); c++) {
                 JSONObject chapter = volume.getJSONObject(c);
                 result.put(Data.object("id", Data.numericId(chapter, "itemId"),
-                        "title", chapter.getString("title"), "webRestriction", restriction(chapter)));
+                        "title", chapter.getString("title"), "order", chapter.optInt("realChapterOrder", result.length() + 1),
+                        "webRestriction", restriction(chapter)));
             }
         }
         if (result.length() == 0) throw new IOException("番茄官网未返回可用章节");

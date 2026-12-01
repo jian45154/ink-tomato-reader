@@ -88,6 +88,10 @@ final class BuiltInText {
         return invoke("paperCommentPage", book, chapter, Integer.toString(anchor), version, cursor, expectedText);
     }
 
+    JSONObject chapterComments(String book, String chapter, String cursor) throws Exception {
+        return invoke("paperChapterComments", book, chapter, cursor);
+    }
+
     private JSONObject invoke(String function, String... args) throws Exception {
         Future<JSONObject> job = runtime.submit(() -> {
             start();
@@ -225,8 +229,10 @@ final class BuiltInText {
         if ("api5-normal-sinfonlinea.fqnovel.com".equals(host)) {
             allowed = ("/reading/reader/full/v".equals(path) && "GET".equals(method))
                     || ("/reading/crypt/registerkey".equals(path) && "POST".equals(method))
+                    || ("/reading/ugc/forum/desc/v1/".equals(path) && "GET".equals(method))
                     || (path.matches("/novel/commentapi/idea/list/[0-9]{1,24}/v1/") && "GET".equals(method))
-                    || (path.matches("/novel/commentapi/comment/list/[0-9]{1,24}/v1/") && "POST".equals(method));
+                    || (path.matches("/novel/commentapi/comment/list/[0-9]{1,24}/v1/") && "POST".equals(method))
+                    || ("/novel/articleapi/feed/v1/".equals(path) && "POST".equals(method));
         }
         if (!allowed || !"https".equals(uri.getScheme()) || uri.getUserInfo() != null
                 || (uri.getPort() != -1 && uri.getPort() != 443)) {

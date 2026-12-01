@@ -1,10 +1,11 @@
 import './quickjs-platform.mjs';
 import { FanqieClient } from 'openfanqie';
 import { chapterParagraphs, commentCounts, commentPage } from './paragraphs.mjs';
+import { chapterDiscussion } from './chapter-comments.mjs';
 
 async function fetchFromAndroid(url, init) {
   const headers = { ...init.headers };
-  if (url.includes('/novel/commentapi/comment/list/')) {
+  if (url.includes('/novel/commentapi/comment/list/') || url.includes('/novel/articleapi/feed/')) {
     for (const name of Object.keys(headers)) if (name.toLowerCase() === 'x-ss-stub') delete headers[name];
   }
   const payload = init.body === undefined ? null : Buffer.from(init.body).toString('base64');
@@ -37,7 +38,8 @@ async function withGuest(operation) {
   } catch (error) {
     // A previously persisted guest session can expire between app launches.
     if (!canRenew || error.status !== 200 || !error.code ||
-        !(error.path === '/reading/reader/full/v' || error.path?.startsWith('/novel/commentapi/'))) throw error;
+        !(error.path === '/reading/reader/full/v' || error.path?.startsWith('/novel/commentapi/')
+          || error.path?.startsWith('/novel/articleapi/') || error.path?.startsWith('/reading/ugc/'))) throw error;
     canRenew = false;
     if (!globalThis.PaperSource.saveProfile('')) throw error;
     client = createClient();
@@ -78,6 +80,40 @@ globalThis.paperReadChapter = (request, bookId, chapterId) =>
       ...content,
       complete: true
     };
+  });
+
+const forums = new Map();
+
+globalThis.paperChapterComments = (request, bookId, chapterId, cursorValue) =>
+  queue(request, '番茄章评', async (sdk) => {
+    let forumId = forums.get(bookId);
+    if (!forumId) {
+      const forum = await sdk.get('/reading/ugc/forum/desc/v1/', [
+        ['relative_id', bookId], ['relative_type', '1'],
+        ['version_code', '74332'], ['version_name', '7.4.3.32'],
+        ['update_version_code', '74332'], ['manifest_version_code', '74332'], ['pv_player', '74332']
+      ]);
+      forumId = String(forum?.forum?.forum_id ?? '');
+      if (!forumId || forumId === '0') throw new Error('这本书没有章评区');
+      forums.set(bookId, forumId);
+    }
+    const cursor = String(cursorValue ?? '');
+    const data = await sdk.post('/novel/articleapi/feed/v1/', [], {
+      source: 2,
+      channel: 7,
+      aid: 1967,
+      sort: 0,
+      count: 20,
+      cursor,
+      business_param: {
+        book_id: bookId,
+        item_id: chapterId,
+        forum_id: forumId,
+        fold_type: 1,
+        need_author_speak: true
+      }
+    });
+    return chapterDiscussion(data, cursor);
   });
 
 const commentQuery = [['compliance_status', '0']];

@@ -84,6 +84,28 @@ final class Library extends SQLiteOpenHelper {
         getWritableDatabase().delete("entries", "kind=?", new String[]{"shelf"});
     }
 
+    void savePendingProgress(JSONObject row) throws JSONException, IOException {
+        put("progress", row.getString("book_id"), row.getString("item_id"), row.toString());
+    }
+
+    JSONArray pendingProgress() throws JSONException {
+        JSONArray result = new JSONArray();
+        try (Cursor cursor = getReadableDatabase().query("entries", new String[]{"payload"},
+                "kind='progress'", null, null, null, null)) {
+            while (cursor.moveToNext()) result.put(new JSONObject(cursor.getString(0)));
+        }
+        return result;
+    }
+
+    void clearPendingProgress(String book, String chapter) {
+        getWritableDatabase().delete("entries", "kind=? AND book=? AND chapter=?",
+                new String[]{"progress", book, chapter});
+    }
+
+    JSONArray aggregate(String kind, String book, String chapter) throws JSONException {
+        return array(kind, book, chapter);
+    }
+
     JSONArray downloadedBooks() throws JSONException {
         JSONArray result = new JSONArray();
         try (Cursor cursor = getReadableDatabase().rawQuery(
