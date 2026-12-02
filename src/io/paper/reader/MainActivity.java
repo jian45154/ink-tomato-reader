@@ -15,7 +15,13 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.text.Layout;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.StaticLayout;
+import android.text.style.AbsoluteSizeSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -61,7 +67,8 @@ public final class MainActivity extends Activity {
     private Future<?> commentLoad, panelLoad, warmLoad;
     private final ExecutorService prefetch = Executors.newSingleThreadExecutor();
     private final Set<String> commentCursors = new HashSet<>();
-    private final ArrayList<String> commentMessages = new ArrayList<>(), commentPages = new ArrayList<>();
+    private final ArrayList<CharSequence> commentMessages = new ArrayList<>(), commentPages = new ArrayList<>();
+    private final Set<Integer> commentBatchStarts = new HashSet<>();
     private JSONObject panelGroup;
     private TextView panelTitle, panelMessage, panelStatus, panelPrevious, panelNext;
     private String panelHeading, panelCursor, panelError;
@@ -1091,6 +1098,7 @@ public final class MainActivity extends Activity {
         commentMessages.clear();
         commentPages.clear();
         commentCursors.clear();
+        commentBatchStarts.clear();
         commentSlot = new FrameLayout(this);
         commentSlot.setBackgroundColor(Color.WHITE);
         commentSlot.setClickable(true);
@@ -1100,7 +1108,7 @@ public final class MainActivity extends Activity {
         panelTitle.setPadding(dp(14), dp(7), dp(14), dp(4));
         panelTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         panel.addView(panelTitle);
-        panelMessage = text("", 15);
+        panelMessage = text("", 18);
         panelMessage.setIncludeFontPadding(false);
         panelMessage.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
         panelMessage.setPadding(dp(14), dp(4), dp(14), dp(4));
@@ -1164,14 +1172,33 @@ public final class MainActivity extends Activity {
     }
 
     private void appendComments(JSONArray items) {
+        int first = commentMessages.size();
+        int authorSize = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12,
+                getResources().getDisplayMetrics()));
         for (int i = 0; items != null && i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
             if (item == null) continue;
             int likes = item.optInt("likes");
             String kind = panelGroup == null ? item.optString("kind", "章评") + " · " : "";
-            commentMessages.add(kind + item.optString("author", "读者")
-                    + (likes > 0 ? " · " + likes + " 赞" : "") + "\n" + item.optString("text"));
+            String author = kind + item.optString("author", "读者")
+                    + (likes > 0 ? " · " + likes + " 赞" : "");
+            SpannableStringBuilder message = new SpannableStringBuilder(author).append('\n')
+                    .append(item.optString("text").trim());
+            int bodyStart = author.length() + 1;
+            message.setSpan(new AbsoluteSizeSpan(authorSize), 0, bodyStart, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            message.setSpan(new ForegroundColorSpan(0xff666666), 0, bodyStart, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (message.length() > bodyStart) {
+                message.setSpan(new StyleSpan(Typeface.BOLD), bodyStart, message.length(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            commentMessages.add(message);
         }
+        if (commentMessages.size() > first) commentBatchStarts.add(first);
+    }
+
+    private StaticLayout commentLayout(CharSequence text, int width) {
+        return StaticLayout.Builder.obtain(text, 0, text.length(), panelMessage.getPaint(), width)
+                .setIncludePad(false).setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
     }
 
     private void paginateComments() {
@@ -1179,17 +1206,34 @@ public final class MainActivity extends Activity {
         int height = panelMessage.getHeight() - panelMessage.getPaddingTop() - panelMessage.getPaddingBottom();
         if (width <= 0 || height <= 0) return;
         commentPages.clear();
-        for (String message : commentMessages) {
-            StaticLayout layout = StaticLayout.Builder.obtain(message, 0, message.length(), panelMessage.getPaint(), width)
-                    .setIncludePad(false).setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
-            for (int line = 0; line < layout.getLineCount(); ) {
+        CharSequence page = "";
+        for (int i = 0; i < commentMessages.size(); i++) {
+            CharSequence message = commentMessages.get(i);
+            if (page.length() > 0) {
+                if (!commentBatchStarts.contains(i)) {
+                    CharSequence combined = new SpannableStringBuilder(page).append("\n\n").append(message);
+                    if (commentLayout(combined, width).getHeight() <= height) {
+                        page = combined;
+                        continue;
+                    }
+                }
+                commentPages.add(page);
+                page = "";
+            }
+            StaticLayout layout = commentLayout(message, width);
+            int line = 0;
+            while (line < layout.getLineCount()) {
                 int next = line + 1;
                 while (next < layout.getLineCount()
                         && layout.getLineTop(next + 1) - layout.getLineTop(line) <= height) next++;
-                commentPages.add(message.substring(layout.getLineStart(line), layout.getLineEnd(next - 1)).trim());
+                int end = layout.getLineEnd(next - 1);
+                if (end > 0 && message.charAt(end - 1) == '\n') end--;
+                page = message.subSequence(layout.getLineStart(line), end);
+                if (next < layout.getLineCount()) commentPages.add(page);
                 line = next;
             }
         }
+        if (page.length() > 0) commentPages.add(page);
         commentItemPage = Math.min(commentItemPage, Math.max(0, commentPages.size() - 1));
     }
 
