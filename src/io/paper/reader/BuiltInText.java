@@ -33,6 +33,13 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 final class BuiltInText {
+    static final class TemporaryFailure extends IOException {
+        TemporaryFailure(String message) { super(message); }
+        TemporaryFailure(String message, Throwable cause) { super(message, cause); }
+    }
+    static final class RateLimitFailure extends IOException {
+        RateLimitFailure(String message) { super(message); }
+    }
     private static BuiltInText instance;
     private final Context context;
     private final ExecutorService runtime = Executors.newSingleThreadExecutor();
@@ -104,6 +111,8 @@ final class BuiltInText {
             }
             JSONObject result = Web.json(reply);
             reply = null;
+            if (result.optBoolean("rateLimited")) throw new RateLimitFailure(result.getString("error"));
+            if (result.optBoolean("retryable")) throw new TemporaryFailure(result.getString("error"));
             if (result.has("error")) throw new IOException(result.getString("error"));
             return result;
         });
@@ -111,7 +120,7 @@ final class BuiltInText {
             return job.get(80, TimeUnit.SECONDS);
         } catch (TimeoutException timeout) {
             job.cancel(true);
-            throw new IOException("番茄接口连接超时，请重试", timeout);
+            throw new TemporaryFailure("番茄接口连接超时，请重试", timeout);
         } catch (InterruptedException cancelled) {
             job.cancel(true);
             throw cancelled;
@@ -215,9 +224,12 @@ final class BuiltInText {
         private String request(String address, String method, String rawHeaders, String body) {
             try {
                 return upstream(URI.create(address), method, new JSONObject(rawHeaders), body).toString();
-            } catch (Exception unavailable) {
-                Log.e("PaperSource", "upstream failed", unavailable);
-                return "{\"error\":\"番茄完整正文网络请求失败\"}";
+            } catch (IOException unavailable) {
+                Log.w("PaperSource", "Upstream request: " + unavailable.getClass().getSimpleName());
+                return "{\"error\":\"番茄网络请求失败\",\"retryable\":true}";
+            } catch (Exception invalid) {
+                Log.w("PaperSource", "Invalid upstream request: " + invalid.getClass().getSimpleName());
+                return "{\"error\":\"番茄请求格式无效\"}";
             }
         }
     }
@@ -236,7 +248,7 @@ final class BuiltInText {
         }
         if (!allowed || !"https".equals(uri.getScheme()) || uri.getUserInfo() != null
                 || (uri.getPort() != -1 && uri.getPort() != 443)) {
-            throw new IOException("正文源目标无效");
+            throw new IllegalArgumentException("正文源目标无效");
         }
         HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
         try {

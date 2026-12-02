@@ -12,9 +12,13 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
+import android.text.Layout;
+import android.text.StaticLayout;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -27,6 +31,7 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,7 +48,7 @@ public final class MainActivity extends Activity {
     private Library library;
     private Books books;
     private LinearLayout root, topBar, bottomBar;
-    private TextView notice, readingLabel, pageLabel, downloadLabel, loginBadge;
+    private TextView notice, bookLabel, readingLabel, pageLabel, downloadLabel, loginBadge;
     private FrameLayout readerFrame, commentSlot, stylePanel;
     private LinearLayout chapterActions, styleBody;
     private ReaderPage reader;
@@ -51,20 +56,24 @@ public final class MainActivity extends Activity {
     private JSONObject openBook, body, commentData;
     private JSONArray chapters;
     private Set<String> offlineChapters = Collections.emptySet();
-    private int chapterIndex, paragraph, offset, screenVersion, readerVersion;
-    private final ArrayList<String> commentCursors = new ArrayList<>();
-    private int panelVersion, commentItemPage;
-    private Future<?> commentLoad, panelLoad;
+    private int chapterIndex, paragraph, offset, screenVersion;
+    private int countsVersion, panelVersion, commentItemPage, commentTotal;
+    private Future<?> commentLoad, panelLoad, warmLoad;
+    private final ExecutorService prefetch = Executors.newSingleThreadExecutor();
+    private final Set<String> commentCursors = new HashSet<>();
+    private final ArrayList<String> commentMessages = new ArrayList<>(), commentPages = new ArrayList<>();
+    private JSONObject panelGroup;
+    private TextView panelTitle, panelMessage, panelStatus, panelPrevious, panelNext;
+    private String panelHeading, panelCursor, panelError;
+    private boolean panelLoading, panelInitial, outsideCommentGesture;
     private Runnable pendingAfterLogin;
     private Runnable progressTask;
     private boolean chromeVisible = true;
     private String lastProgressSignature = "";
-    private JSONArray chapterCommentItems;
-    private String chapterCommentNext = "";
-    private int chapterCommentTotal, chapterCommentPage;
     private String screen = "";
     private boolean localTab, loadingChapter, includeComments = true;
     private String commentError = "";
+    private long nextCommentCountsAttempt;
     private volatile boolean cancelDownload;
     private boolean downloading, destroyed;
     private String downloadingBook, downloadStatus = "";
@@ -207,7 +216,7 @@ public final class MainActivity extends Activity {
 
     private void status(String message) {
         notice.setText(message);
-        notice.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        notice.setVisibility(message.isEmpty() || "reader".equals(screen) && !chromeVisible ? View.GONE : View.VISIBLE);
     }
 
     private void statusLine() {
@@ -284,7 +293,8 @@ public final class MainActivity extends Activity {
         editor.apply();
     }
 
-    private void probeLoginBadge() {        String session = account.getString("session", "");
+    private void probeLoginBadge() {
+        String session = account.getString("session", "");
         if (session.isEmpty()) {
             if (loginBadge != null) loginBadge.setText("未登录 · 点此连接");
             return;
@@ -510,10 +520,14 @@ public final class MainActivity extends Activity {
     private static final class OpenedBook {
         final JSONArray directory;
         final Set<String> saved;
+        final JSONObject cloud;
+        final String title;
 
-        OpenedBook(JSONArray directory, Set<String> saved) {
+        OpenedBook(JSONArray directory, Set<String> saved, JSONObject cloud, String title) {
             this.directory = directory;
             this.saved = saved;
+            this.cloud = cloud;
+            this.title = title;
         }
     }
 
@@ -521,7 +535,38 @@ public final class MainActivity extends Activity {
         status("正在打开目录…");
         int generation = ++screenVersion;
         String id = book.optString("id");
-        run(foreground, () -> new OpenedBook(books.directory(id, false), library.savedChapters(id)), result -> {
+        String session = account.getString("session", "");
+        run(foreground, () -> {
+            JSONArray directory = books.directory(id, false);
+            Set<String> saved = library.savedChapters(id);
+            JSONObject cloud = Data.object("chapter", Data.value(book, "cloudChapter"),
+                    "offset", book.optInt("cloudOffset"));
+            String title = book.optString("title");
+            if (Books.SAMPLE.equals(id)) return new OpenedBook(directory, saved, cloud, title);
+            String placeholder = "番茄作品 " + id;
+            if (title.equals(placeholder)) title = prefs.getString("bookTitle/" + id, title);
+            try {
+                JSONArray shelf = library.array("shelf", "", "");
+                for (int i = 0; i < shelf.length(); i++) {
+                    JSONObject entry = shelf.getJSONObject(i);
+                    if (id.equals(entry.optString("id"))) {
+                        cloud = Data.object("chapter", Data.value(entry, "cloudChapter"),
+                                "offset", entry.optInt("cloudOffset"));
+                        if (title.equals(placeholder)) title = entry.optString("title", title);
+                        break;
+                    }
+                }
+                String override = prefs.getString("cloud/" + id, "");
+                if (!override.isEmpty()) cloud = new JSONObject(override);
+            } catch (org.json.JSONException invalid) {
+                // Keep the last readable position.
+            }
+            if (!session.isEmpty() && !preferOffline) {
+                try { cloud = fanqie.readingProgress(session, id); }
+                catch (Exception unavailable) { /* A saved position is usable offline. */ }
+            }
+            return new OpenedBook(directory, saved, cloud, title);
+        }, result -> {
             if (screenVersion != generation) return;
             openBook = book;
             chapters = result.directory;
@@ -531,7 +576,14 @@ public final class MainActivity extends Activity {
             String local = prefs.getString("position/" + id, "");
             String[] saved = local.split(":", -1);
             int localIndex = saved.length == 3 ? locate(saved[0]) : -1;
-            int cloudIndex = locate(Data.value(book, "cloudChapter"));
+            String cloudChapter = result.cloud.optString("chapter");
+            int cloudIndex = locate(cloudChapter);
+            int cloudOffset = Math.max(0, result.cloud.optInt("offset"));
+            try {
+                openBook.put("cloudChapter", cloudChapter);
+                openBook.put("title", result.title);
+            }
+            catch (org.json.JSONException invalid) { /* Optional shelf metadata. */ }
             int available = -1;
             if (preferOffline && !offlineChapters.isEmpty()) {
                 for (int i = 0; i < chapters.length(); i++) {
@@ -546,13 +598,13 @@ public final class MainActivity extends Activity {
             body = null;
             commentData = null;
             commentError = "";
-            chapterIndex = localIndex >= 0 ? localIndex : cloudIndex >= 0 ? cloudIndex : Math.max(available, 0);
+            lastProgressSignature = "";
+            chapterIndex = Math.max(Math.max(localIndex, cloudIndex), 0);
+            if (localIndex < 0 && cloudIndex < 0) chapterIndex = Math.max(available, 0);
             reading();
-            if (localIndex >= 0) {
-                load(chapterIndex, nonnegative(saved[1]), nonnegative(saved[2]), false, false);
-            } else {
-                load(chapterIndex, 0, 0, false, false);
-            }
+            load(chapterIndex, localIndex == chapterIndex ? nonnegative(saved[1]) : 0,
+                    localIndex == chapterIndex ? nonnegative(saved[2]) : 0, false, false,
+                    cloudIndex == chapterIndex ? cloudOffset : 0);
         }, error -> { if (screenVersion == generation) status(error); });
     }
 
@@ -581,18 +633,20 @@ public final class MainActivity extends Activity {
         loadingChapter = false;
         LinearLayout bar = row();
         bar.setPadding(dp(10), dp(7), dp(10), dp(7));
-        bar.addView(action("书架", false, this::home));
         LinearLayout labels = column();
         labels.setPadding(dp(5), 0, dp(5), 0);
+        bookLabel = text("", 14);
+        bookLabel.setSingleLine(true);
+        bookLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        labels.addView(bookLabel);
         readingLabel = text("", 15);
-        readingLabel.setGravity(Gravity.CENTER);
         readingLabel.setSingleLine(true);
         readingLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
         labels.addView(readingLabel);
         pageLabel = text("", 12);
-        pageLabel.setGravity(Gravity.CENTER);
         labels.addView(pageLabel);
         bar.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+        bar.addView(action("书架", false, this::home));
         bar.addView(action("更多", false, this::readerMenu));
         topBar = bar;
         root.addView(bar);
@@ -602,7 +656,7 @@ public final class MainActivity extends Activity {
         readerFrame.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
             if (view == readerFrame && commentSlot != null && b - t != oldB - oldT) {
                 FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) commentSlot.getLayoutParams();
-                params.height = Math.max(dp(1), (b - t) * 2 / 5);
+                params.height = commentHeight();
                 commentSlot.setLayoutParams(params);
             }
         });
@@ -724,7 +778,10 @@ public final class MainActivity extends Activity {
             @Override public void step(int direction) { turn(direction); }
             @Override public void showComments(int index) { openComments(index); }
             @Override public void toggleChrome() { MainActivity.this.toggleChrome(); }
-            @Override public void changes(Rect area, boolean turnedPage) { if (ink != null) ink.change(area, turnedPage); }
+            @Override public void changes(Rect area, boolean turnedPage) {
+                updateReadingLabel();
+                if (ink != null) ink.change(area, turnedPage);
+            }
             @Override public void position(int currentParagraph, int currentOffset) {
                 paragraph = currentParagraph;
                 offset = currentOffset;
@@ -737,12 +794,13 @@ public final class MainActivity extends Activity {
 
     private void scheduleProgressUpload() {
         if (body == null || chapters == null || Books.SAMPLE.equals(bookId())) return;
-        String signature = chapterId(chapterIndex) + ":" + paragraph + ":" + offset;
+        String signature = bookId() + ":" + chapterId(chapterIndex) + ":" + paragraph + ":" + offset;
         if (signature.equals(lastProgressSignature)) return;
         if (progressTask != null) ui.removeCallbacks(progressTask);
         progressTask = () -> {
+            progressTask = null;
             lastProgressSignature = signature;
-            uploadProgress(false);
+            uploadProgress();
         };
         ui.postDelayed(progressTask, 1800);
     }
@@ -756,7 +814,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private JSONObject progressRow() throws Exception {
+    private JSONObject progressRow() throws org.json.JSONException {
         JSONArray paragraphs = body.getJSONArray("paragraphs");
         int total = 0;
         for (int i = 0; i < paragraphs.length(); i++) total += paragraphs.getString(i).length();
@@ -765,7 +823,7 @@ public final class MainActivity extends Activity {
             read += paragraphs.getString(i).length();
         }
         if (paragraph < paragraphs.length()) {
-            read += Math.max(0, Math.min(offset, paragraphs.getString(paragraph).length()));
+            read += Math.max(0, Math.min(offset - 2, paragraphs.getString(paragraph).length()));
         } else {
             read = total;
         }
@@ -775,39 +833,32 @@ public final class MainActivity extends Activity {
                 "index", chapter == null ? chapterIndex + 1 : chapter.optInt("order", chapterIndex + 1));
     }
 
-    private void uploadProgress(boolean retry) {
+    private void uploadProgress() {
         String session = account.getString("session", "");
         if (session.isEmpty() || body == null) return;
+        final JSONObject row;
+        try { row = progressRow(); }
+        catch (org.json.JSONException invalid) { return; }
+        String title = body.optString("title");
+        String id = row.optString("book_id"), chapter = row.optString("item_id");
         runWithFailure(foreground, () -> {
-            JSONObject row = progressRow();
+            library.savePendingProgress(row);
             fanqie.updateProgress(session, row);
-            return row;
-        }, row -> {
+            library.clearPendingProgress(id, chapter);
+            return true;
+        }, sent -> {
+            if (!session.equals(account.getString("session", ""))) return;
             try {
-                library.clearPendingProgress(row.getString("book_id"), row.getString("item_id"));
-            } catch (Exception ignored) {
-                // The next successful upload uses REPLACE and clears the same key.
-            }
-            try {
-                openBook.put("cloudChapter", row.getString("item_id"));
-                openBook.put("cloudTitle", body.getString("title"));
-            } catch (Exception ignored) {
-                // Cloud progress still advances even if the title cannot be stored locally.
-            }
-            try {
-                prefs.edit().putString("cloud/" + row.optString("book_id"), Data.object(
-                        "chapter", row.optString("item_id"), "title", body.optString("title"),
-                        "time", System.currentTimeMillis() / 1000).toString()).apply();
-            } catch (Exception ignored) {
-                // The shelf will show the synced server value on the next sync.
-            }
+                if (openBook != null && id.equals(bookId())) openBook.put("cloudChapter", chapter);
+                prefs.edit().putString("cloud/" + id, Data.object("chapter", chapter, "title", title,
+                        "offset", row.optInt("read_progress")).toString()).apply();
+            } catch (org.json.JSONException ignored) { }
         }, error -> {
-            if (error instanceof Fanqie.LoginRequired) {
-                try { library.savePendingProgress(progressRow()); } catch (Exception ignored) { }
+            if (!session.equals(account.getString("session", ""))) return;
+            if (error instanceof Fanqie.LoginRequired && "reader".equals(screen) && id.equals(bookId())) {
                 expireAndLogin(this::flushPendingProgress);
-            } else {
-                try { library.savePendingProgress(progressRow()); } catch (Exception ignored) { }
-                if (chromeVisible) status("进度待同步 · 联网后自动重试");
+            } else if ("reader".equals(screen) && id.equals(bookId()) && chromeVisible) {
+                status("进度待同步 · 联网后自动重试");
             }
         });
     }
@@ -837,13 +888,21 @@ public final class MainActivity extends Activity {
     }
 
     private void updateReadingLabel() {
-        String title = body == null ? openBook.optString("title") : body.optString("title");
+        JSONObject chapter = chapters.optJSONObject(chapterIndex);
+        String title = body == null ? Data.value(chapter, "title") : body.optString("title");
+        int order = chapter == null ? chapterIndex + 1 : chapter.optInt("order", chapterIndex + 1);
+        bookLabel.setText(openBook.optString("title"));
         String page = reader == null || body == null ? "" : reader.label();
-        readingLabel.setText(title);
+        String shortTitle = title.replaceFirst("^第\\s*[0-9零〇一二三四五六七八九十百千万两]+\\s*章[\\s　：:、·-]*", "");
+        readingLabel.setText("第 " + order + " 章" + (shortTitle.isEmpty() ? "" : " · " + shortTitle));
         pageLabel.setText(page);
     }
 
     private void load(int index, int start, int at, boolean end, boolean turnedPage) {
+        load(index, start, at, end, turnedPage, 0);
+    }
+
+    private void load(int index, int start, int at, boolean end, boolean turnedPage, int cloudOffset) {
         if (loadingChapter || index < 0 || index >= chapters.length()) return;
         if (body != null) flushProgressNow();
         cancelCommentWork();
@@ -851,10 +910,6 @@ public final class MainActivity extends Activity {
         notice.setOnClickListener(null);
         chapterActions.setVisibility(View.GONE);
         status(body == null ? "正在打开章节…" : "");
-        chapterCommentItems = null;
-        chapterCommentNext = "";
-        chapterCommentTotal = 0;
-        chapterCommentPage = 0;
         int generation = screenVersion;
         String book = bookId();
         JSONObject chapter = chapters.optJSONObject(index);
@@ -873,21 +928,32 @@ public final class MainActivity extends Activity {
                     // Title metadata is optional; keep the book ID label if it is unavailable.
                 }
             }
+            String title = openBook.optString("title");
+            if (!Books.SAMPLE.equals(book) && !title.isEmpty() && !title.equals("番茄作品 " + book)) {
+                prefs.edit().putString("bookTitle/" + book, title).apply();
+            }
             commentData = null;
             commentError = "";
-            ++readerVersion;
-            renderChapter(start, at, end, turnedPage);
+            nextCommentCountsAttempt = 0;
+            JSONArray paragraphs = body.optJSONArray("paragraphs");
+            int cloudParagraph = 0, remaining = cloudOffset;
+            while (cloudParagraph + 1 < paragraphs.length() && remaining >= paragraphs.optString(cloudParagraph).length()) {
+                remaining -= paragraphs.optString(cloudParagraph++).length();
+            }
+            int cloudAt = Math.min(remaining, paragraphs.optString(cloudParagraph).length()) + 2;
+            boolean useCloud = cloudOffset > 0 && (cloudParagraph > start || cloudParagraph == start && cloudAt > at);
+            renderChapter(useCloud ? cloudParagraph : start, useCloud ? cloudAt : at, end, turnedPage);
             loadComments();
         }, error -> {
             if (generation != screenVersion) return;
             loadingChapter = false;
             if (error instanceof Fanqie.LoginRequired) {
-                expireAndLogin(() -> load(index, start, at, end, turnedPage));
+                expireAndLogin(() -> load(index, start, at, end, turnedPage, cloudOffset));
             } else if (error instanceof Fanqie.ChapterUnavailable) {
                 showChapterUnavailable(index, error.getMessage());
             } else {
                 status(errorMessage(error) + " · 点击重试");
-                notice.setOnClickListener(v -> load(index, start, at, end, turnedPage));
+                notice.setOnClickListener(v -> load(index, start, at, end, turnedPage, cloudOffset));
             }
         });
     }
@@ -923,12 +989,15 @@ public final class MainActivity extends Activity {
     }
 
     private void loadComments() {
+        if (body == null || loadingChapter || commentLoad != null
+                || commentSlot != null || SystemClock.elapsedRealtime() < nextCommentCountsAttempt) return;
         int generation = screenVersion;
-        int version = readerVersion;
+        int version = ++countsVersion;
         String book = bookId(), chapter = chapterId(chapterIndex), source = commentSource();
         JSONObject current = body;
         commentLoad = run(discussion, () -> books.comments(book, chapter, current, source), value -> {
-            if (generation != screenVersion || version != readerVersion) return;
+            if (generation != screenVersion || version != countsVersion) return;
+            commentLoad = null;
             commentData = value;
             commentError = "";
             if (value != null) {
@@ -936,14 +1005,17 @@ public final class MainActivity extends Activity {
                 warmVisibleComments(value);
             }
         }, error -> {
-            if (generation == screenVersion && version == readerVersion) {
+            if (generation == screenVersion && version == countsVersion) {
+                commentLoad = null;
                 commentError = error;
+                nextCommentCountsAttempt = SystemClock.elapsedRealtime() + 8_000L;
             }
         });
     }
 
     private void warmVisibleComments(JSONObject metadata) {
-        if (reader == null || body == null || metadata == null) return;
+        cancelPrefetch();
+        if (reader == null || body == null || metadata == null || commentSlot != null || downloading) return;
         int[] visible = reader.visibleParagraphs();
         int[] next = reader.nextPageParagraphs();
         int[] positions = new int[visible.length + next.length];
@@ -951,18 +1023,33 @@ public final class MainActivity extends Activity {
         System.arraycopy(next, 0, positions, visible.length, next.length);
         String book = bookId(), chapter = chapterId(chapterIndex);
         JSONObject current = body;
-        run(discussion, () -> {
-            books.warmComments(book, chapter, current, metadata, positions);
-            return true;
-        }, ignored -> { }, ignored -> { });
+        if (positions.length == 0) return;
+        warmLoad = prefetch.submit(() -> {
+            try {
+                Thread.sleep(350);
+                books.warmComments(book, chapter, current, metadata, positions);
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    private void cancelPrefetch() {
+        if (warmLoad != null) warmLoad.cancel(true);
+        warmLoad = null;
     }
 
     private void turn(int direction) {
+        if (commentSlot != null) {
+            turnComment(direction);
+            return;
+        }
         if (reader == null || body == null || loadingChapter) return;
-        closeComments();
         if (reader.turn(direction)) {
             chapterActions.setVisibility(View.GONE);
             status("");
+            if (commentData == null) loadComments();
+            else warmVisibleComments(commentData);
             return;
         }
         int index = chapterIndex + direction;
@@ -970,231 +1057,169 @@ public final class MainActivity extends Activity {
     }
 
     private void openComments(int index) {
-        if (commentData == null) return;
+        if (commentData == null || loadingChapter) return;
         JSONArray groups = commentData.optJSONArray("groups");
         for (int i = 0; i < groups.length(); i++) {
             JSONObject group = groups.optJSONObject(i);
             if (group.optInt("paragraph") == index) {
-                if (group.has("upstreamIndex")) {
-                    commentCursors.clear();
-                    commentCursors.add("");
-                    loadCommentPage(index, group, 0);
-                } else {
-                    showComments(index, group, 0);
-                }
+                openCommentPanel("第 " + (index + 1) + " 段段评", group);
                 return;
             }
         }
     }
 
-    private void showComments(int index, JSONObject group, int page) {
-        commentItemPage = page;
-        renderCommentPanel(index, group.optInt("count"), group.optJSONArray("items"),
-                "此段暂未提供评论正文。", null, null, null);
-    }
-
-    private void loadCommentPage(int index, JSONObject group, int page) {
-        if (panelLoad != null) panelLoad.cancel(true);
-        int generation = ++panelVersion;
-        commentItemPage = 0;
-        int screenGeneration = screenVersion;
-        String book = bookId(), chapter = chapterId(chapterIndex), cursor = commentCursors.get(page);
-        JSONObject metadata = commentData;
-        JSONObject current = body;
-        int count = group.optInt("count");
-        Runnable previous = page > 0 ? () -> loadCommentPage(index, group, page - 1) : null;
-        renderCommentPanel(index, count, new JSONArray(), "正在加载本段评论…", previous, null, null);
-        panelLoad = run(discussion, () -> books.commentPage(book, chapter, current, metadata, group, cursor, false), value -> {
-            if (screenGeneration != screenVersion || generation != panelVersion) return;
-            while (commentCursors.size() > page + 1) commentCursors.remove(commentCursors.size() - 1);
-            String nextCursor = Data.value(value, "nextCursor");
-            Runnable next = null;
-            if (!nextCursor.isEmpty() && !commentCursors.contains(nextCursor)) {
-                commentCursors.add(nextCursor);
-                next = () -> loadCommentPage(index, group, page + 1);
-            }
-            renderCommentPanel(index, count, value.optJSONArray("items"), "本次没有可显示的评论。", previous, next, null);
-        }, error -> {
-            if (screenGeneration != screenVersion || generation != panelVersion) return;
-            renderCommentPanel(index, count, new JSONArray(), error, previous, null,
-                    () -> loadCommentPage(index, group, page));
-        });
-    }
-
-    private void renderCommentPanel(int index, int count, JSONArray items, String empty,
-                                    Runnable older, Runnable newer, Runnable retry) {
-        if (commentSlot == null) {
-            commentSlot = new FrameLayout(this);
-            commentSlot.setBackgroundColor(Color.WHITE);
-            commentSlot.setClickable(true);
-            readerFrame.addView(commentSlot, new FrameLayout.LayoutParams(-1, Math.max(dp(1), readerFrame.getHeight() * 2 / 5), Gravity.BOTTOM));
-        }
-        commentSlot.removeAllViews();
-        LinearLayout panel = column();
-        rule(panel);
-        LinearLayout header = row();
-        header.setPadding(dp(13), dp(5), dp(13), dp(5));
-        TextView commentLabel = text("第 " + (index + 1) + " 段  /  " + count + " 条段评", 16);
-        commentLabel.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        header.addView(commentLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(action("关闭", false, this::closeComments));
-        panel.addView(header);
-
-        LinearLayout list = column();
-        list.setPadding(dp(14), 0, dp(14), 0);
-        int perPage = 3;
-        int totalPages = Math.max(1, (items.length() + perPage - 1) / perPage);
-        commentItemPage = Math.max(0, Math.min(commentItemPage, totalPages - 1));
-        int from = commentItemPage * perPage;
-        int to = Math.min(items.length(), from + perPage);
-        if (from >= items.length()) list.addView(text(empty, 15));
-        for (int i = from; i < to; i++) {
-            JSONObject item = items.optJSONObject(i);
-            TextView message = text(item.optString("author", "读者") + "  ·  " + item.optString("text"), 15);
-            message.setPadding(0, dp(6), 0, dp(6));
-            list.addView(message);
-        }
-        panel.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        if (totalPages > 1 || older != null || newer != null || retry != null) {
-            LinearLayout paging = row();
-            paging.setPadding(dp(13), 0, dp(13), dp(5));
-            if (totalPages > 1) {
-                if (commentItemPage > 0) {
-                    rowAction(paging, "本页←", false, () -> {
-                        commentItemPage--;
-                        renderCommentPanel(index, count, items, empty, older, newer, retry);
-                    });
-                }
-                TextView position = text((commentItemPage + 1) + "/" + totalPages, 13);
-                position.setGravity(Gravity.CENTER);
-                paging.addView(position, new LinearLayout.LayoutParams(0, -2, 1));
-                if (commentItemPage + 1 < totalPages) {
-                    rowAction(paging, "→本页", false, () -> {
-                        commentItemPage++;
-                        renderCommentPanel(index, count, items, empty, older, newer, retry);
-                    });
-                }
-            }
-            if (older != null) rowAction(paging, "上页评论", false, older);
-            if (newer != null) rowAction(paging, "下页评论", false, newer);
-            if (retry != null) rowAction(paging, "重试", false, retry);
-            panel.addView(paging);
-        }
-        commentSlot.addView(panel, new FrameLayout.LayoutParams(-1, -1));
-        refreshPanel();
-    }
-
     private void openChapterComments() {
-        if (body == null) return;
+        if (body != null && !loadingChapter) openCommentPanel("本章评论", null);
+    }
+
+    private int commentHeight() {
+        return Math.max(dp(1), readerFrame.getHeight() * 3 / 5);
+    }
+
+    private void openCommentPanel(String heading, JSONObject group) {
+        closeStylePanel();
         closeComments();
-        chapterCommentItems = new JSONArray();
-        chapterCommentNext = "";
-        chapterCommentTotal = 0;
-        chapterCommentPage = 0;
-        renderChapterComments("正在加载本章评论…", false);
-        loadChapterCommentPage("");
-    }
-
-    private void loadChapterCommentPage(String cursor) {
-        if (panelLoad != null) panelLoad.cancel(true);
-        int generation = ++panelVersion;
-        int screenGeneration = screenVersion;
-        String book = bookId(), chapter = chapterId(chapterIndex);
-        if (chapterCommentItems.length() == 0) renderChapterComments("正在加载本章评论…", false);
-        final String requested = cursor;
-        panelLoad = run(discussion, () -> books.chapterComments(book, chapter, requested), value -> {
-            if (screenGeneration != screenVersion || generation != panelVersion) return;
-            JSONArray items = value.optJSONArray("items");
-            if (items == null) items = new JSONArray();
-            int before = chapterCommentItems.length();
-            for (int i = 0; i < items.length(); i++) chapterCommentItems.put(items.optJSONObject(i));
-            chapterCommentTotal = Math.max(value.optInt("total", 0), chapterCommentItems.length());
-            chapterCommentNext = Data.value(value, "nextCursor");
-            if (before > 0) chapterCommentPage = before / 2;
-            renderChapterComments(chapterCommentItems.length() == 0 ? "本章还没有评论。" : "", false);
-        }, error -> {
-            if (screenGeneration != screenVersion || generation != panelVersion) return;
-            if (chapterCommentItems.length() == 0) {
-                renderChapterComments("章评加载失败：" + error, true);
-            } else {
-                status("章评加载失败：" + error);
-                renderChapterComments("", false);
-            }
-        });
-    }
-
-    private void renderChapterComments(String empty, boolean retry) {
-        if (commentSlot == null) {
-            commentSlot = new FrameLayout(this);
-            commentSlot.setBackgroundColor(Color.WHITE);
-            commentSlot.setClickable(true);
-            readerFrame.addView(commentSlot, new FrameLayout.LayoutParams(-1,
-                    Math.max(dp(1), readerFrame.getHeight() * 2 / 5), Gravity.BOTTOM));
-        }
-        commentSlot.removeAllViews();
-        JSONArray items = chapterCommentItems == null ? new JSONArray() : chapterCommentItems;
+        cancelPrefetch();
+        cancelCommentCounts();
+        panelHeading = heading;
+        panelGroup = group;
+        panelCursor = panelError = "";
+        panelInitial = group == null || group.has("upstreamIndex");
+        panelLoading = false;
+        commentTotal = group == null ? 0 : group.optInt("count");
+        commentItemPage = 0;
+        commentMessages.clear();
+        commentPages.clear();
+        commentCursors.clear();
+        commentSlot = new FrameLayout(this);
+        commentSlot.setBackgroundColor(Color.WHITE);
+        commentSlot.setClickable(true);
         LinearLayout panel = column();
         rule(panel);
-        LinearLayout header = row();
-        header.setPadding(dp(13), dp(5), dp(13), dp(5));
-        TextView label = text("本章评论 / " + chapterCommentTotal + " 条", 16);
-        label.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        header.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(action("关闭", false, this::closeComments));
-        panel.addView(header);
-
-        LinearLayout list = column();
-        list.setPadding(dp(14), 0, dp(14), 0);
-        int perPage = 2;
-        int totalPages = Math.max(1, (items.length() + perPage - 1) / perPage);
-        chapterCommentPage = Math.max(0, Math.min(chapterCommentPage, totalPages - 1));
-        int from = chapterCommentPage * perPage;
-        int to = Math.min(items.length(), from + perPage);
-        if (items.length() == 0) list.addView(text(empty, 15));
-        for (int i = from; i < to; i++) {
-            JSONObject item = items.optJSONObject(i);
-            int likes = item.optInt("likes");
-            TextView message = text(item.optString("kind", "章评") + " · " + item.optString("author", "书友")
-                    + (likes > 0 ? " · " + likes + " 赞" : "") + "\n" + item.optString("text"), 15);
-            message.setPadding(0, dp(5), 0, dp(5));
-            message.setMaxLines(3);
-            message.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            list.addView(message);
-        }
-        panel.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-
+        panelTitle = text("", 16);
+        panelTitle.setPadding(dp(14), dp(7), dp(14), dp(4));
+        panelTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        panel.addView(panelTitle);
+        panelMessage = text("", 15);
+        panelMessage.setIncludeFontPadding(false);
+        panelMessage.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
+        panelMessage.setPadding(dp(14), dp(4), dp(14), dp(4));
+        panel.addView(panelMessage, new LinearLayout.LayoutParams(-1, 0, 1));
+        panelMessage.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (view == panelMessage && commentSlot != null && (r - l != oldR - oldL || b - t != oldB - oldT)) {
+                paginateComments();
+                displayComments();
+            }
+        });
+        panelStatus = text("", 12);
+        panelStatus.setSingleLine(true);
+        panelStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        panelStatus.setPadding(dp(14), 0, dp(14), 0);
+        panel.addView(panelStatus);
         LinearLayout paging = row();
         paging.setPadding(dp(13), 0, dp(13), dp(5));
-        if (totalPages > 1) {
-            if (chapterCommentPage > 0) {
-                rowAction(paging, "本页←", false, () -> {
-                    chapterCommentPage--;
-                    renderChapterComments(empty, retry);
-                });
-            }
-            TextView position = text((chapterCommentPage + 1) + "/" + totalPages, 13);
-            position.setGravity(Gravity.CENTER);
-            paging.addView(position, new LinearLayout.LayoutParams(0, -2, 1));
-            if (chapterCommentPage + 1 < totalPages) {
-                rowAction(paging, "→本页", false, () -> {
-                    chapterCommentPage++;
-                    renderChapterComments(empty, retry);
-                });
-            }
-        }
-        if (!chapterCommentNext.isEmpty()) {
-            rowAction(paging, "加载更多", false, () -> loadChapterCommentPage(chapterCommentNext));
-        }
-        if (retry) rowAction(paging, "重试", false, () -> loadChapterCommentPage(""));
+        panelPrevious = action("上一页", false, () -> turnComment(-1));
+        panelNext = action("下一页", false, () -> turnComment(1));
+        paging.addView(panelPrevious, new LinearLayout.LayoutParams(0, -2, 1));
+        paging.addView(panelNext, new LinearLayout.LayoutParams(0, -2, 1));
         panel.addView(paging);
         commentSlot.addView(panel, new FrameLayout.LayoutParams(-1, -1));
+        readerFrame.addView(commentSlot, new FrameLayout.LayoutParams(-1, commentHeight(), Gravity.BOTTOM));
+        if (panelInitial) loadPanelPage();
+        else {
+            appendComments(group.optJSONArray("items"));
+            displayComments();
+        }
+    }
+
+    private void loadPanelPage() {
+        int generation = ++panelVersion;
+        String book = bookId(), chapter = chapterId(chapterIndex), cursor = panelCursor;
+        JSONObject current = body, metadata = commentData, group = panelGroup;
+        panelLoading = true;
+        panelError = "";
+        displayComments();
+        panelLoad = run(discussion, () -> group == null ? books.chapterComments(book, chapter, cursor)
+                : books.commentPage(book, chapter, current, metadata, group, cursor, false), value -> {
+            if (generation != panelVersion) return;
+            panelLoading = panelInitial = false;
+            panelLoad = null;
+            commentCursors.add(cursor);
+            String next = Data.value(value, "nextCursor");
+            panelCursor = commentCursors.contains(next) ? "" : next;
+            int before = commentPages.size();
+            boolean advance = commentItemPage == before - 1;
+            appendComments(value.optJSONArray("items"));
+            commentTotal = Math.max(Math.max(commentTotal, value.optInt("total")), commentMessages.size());
+            paginateComments();
+            if (advance && commentPages.size() > before) commentItemPage = before;
+            displayComments();
+        }, error -> {
+            if (generation != panelVersion) return;
+            panelLoading = false;
+            panelLoad = null;
+            panelError = error;
+            displayComments();
+        });
+    }
+
+    private void appendComments(JSONArray items) {
+        for (int i = 0; items != null && i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            int likes = item.optInt("likes");
+            String kind = panelGroup == null ? item.optString("kind", "章评") + " · " : "";
+            commentMessages.add(kind + item.optString("author", "读者")
+                    + (likes > 0 ? " · " + likes + " 赞" : "") + "\n" + item.optString("text"));
+        }
+    }
+
+    private void paginateComments() {
+        int width = panelMessage.getWidth() - panelMessage.getPaddingLeft() - panelMessage.getPaddingRight();
+        int height = panelMessage.getHeight() - panelMessage.getPaddingTop() - panelMessage.getPaddingBottom();
+        if (width <= 0 || height <= 0) return;
+        commentPages.clear();
+        for (String message : commentMessages) {
+            StaticLayout layout = StaticLayout.Builder.obtain(message, 0, message.length(), panelMessage.getPaint(), width)
+                    .setIncludePad(false).setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
+            for (int line = 0; line < layout.getLineCount(); ) {
+                int next = line + 1;
+                while (next < layout.getLineCount()
+                        && layout.getLineTop(next + 1) - layout.getLineTop(line) <= height) next++;
+                commentPages.add(message.substring(layout.getLineStart(line), layout.getLineEnd(next - 1)).trim());
+                line = next;
+            }
+        }
+        commentItemPage = Math.min(commentItemPage, Math.max(0, commentPages.size() - 1));
+    }
+
+    private void turnComment(int direction) {
+        int next = commentItemPage + direction;
+        if (next >= 0 && next < commentPages.size()) {
+            commentItemPage = next;
+            displayComments();
+        } else if (direction > 0 && !panelLoading && (panelInitial || !panelCursor.isEmpty())) {
+            loadPanelPage();
+        }
+    }
+
+    private void displayComments() {
+        boolean more = panelInitial || !panelCursor.isEmpty();
+        panelTitle.setText(panelHeading + " · " + commentTotal + " 条");
+        if (!commentPages.isEmpty()) panelMessage.setText(commentPages.get(commentItemPage));
+        else if (panelLoading) panelMessage.setText("正在加载评论…");
+        else if (!panelError.isEmpty()) panelMessage.setText(panelError + "\n点击下一页重试。");
+        else if (commentMessages.isEmpty()) panelMessage.setText(more ? "本批无可显示评论，可继续翻页。" : "暂无可显示的评论。");
+        String position = commentPages.isEmpty() ? "" : "第 " + (commentItemPage + 1) + " 页";
+        panelStatus.setText(panelLoading ? "正在加载…" : !panelError.isEmpty() ? "加载失败 · 下一页重试" : position);
+        panelPrevious.setEnabled(commentItemPage > 0);
+        panelNext.setEnabled(commentItemPage + 1 < commentPages.size() || more && !panelLoading);
         refreshPanel();
     }
 
     private void refreshPanel() {
         int height = readerFrame.getHeight();
-        ink.change(new Rect(0, height - height * 2 / 5, readerFrame.getWidth(), height), false);
+        ink.change(new Rect(0, height - commentHeight(), readerFrame.getWidth(), height), false);
     }
 
     private void closeComments() {
@@ -1203,6 +1228,7 @@ public final class MainActivity extends Activity {
         readerFrame.removeView(commentSlot);
         commentSlot = null;
         refreshPanel();
+        if (commentData == null) loadComments();
     }
 
     private void cancelPanelLoad() {
@@ -1213,6 +1239,12 @@ public final class MainActivity extends Activity {
 
     private void cancelCommentWork() {
         cancelPanelLoad();
+        cancelPrefetch();
+        cancelCommentCounts();
+    }
+
+    private void cancelCommentCounts() {
+        countsVersion++;
         if (commentLoad != null) commentLoad.cancel(true);
         commentLoad = null;
     }
@@ -1221,10 +1253,6 @@ public final class MainActivity extends Activity {
         body = null;
         commentData = null;
         commentError = "";
-        chapterCommentItems = null;
-        chapterCommentNext = "";
-        chapterCommentTotal = 0;
-        chapterCommentPage = 0;
         chapterIndex = index;
         paragraph = offset = 0;
         reading();
@@ -1298,7 +1326,10 @@ public final class MainActivity extends Activity {
         statusLine();
         if (!commentError.isEmpty()) {
             status("段评：" + commentError);
-            root.addView(action("重试段评", false, this::returnToReader));
+            root.addView(action("重试段评", false, () -> {
+                nextCommentCountsAttempt = 0;
+                returnToReader();
+            }));
         }
         root.addView(action("本章评论（章评）", false, () -> { returnToReader(); openChapterComments(); }));
         int cloudIndex = locate(Data.value(openBook, "cloudChapter"));
@@ -1311,7 +1342,7 @@ public final class MainActivity extends Activity {
         show("download", true);
         heading("纸页 / 离线", "下载到本地", openBook.optString("title"));
         if (!downloading) {
-            root.addView(action(includeComments ? "正文 + 全部段评（点击切换）" : "仅正文（点击切换）", includeComments,
+            root.addView(action(includeComments ? "正文 + 段评和章评（点击切换）" : "仅正文（点击切换）", includeComments,
                     () -> { includeComments = !includeComments; downloadScreen(); }));
         }
         LinearLayout choices = row();
@@ -1336,7 +1367,7 @@ public final class MainActivity extends Activity {
         downloading = true;
         cancelDownload = false;
         downloadingBook = bookId();
-        downloadStatus = !entireBook && includeComments ? "正在保存当前章正文和段评…" : "正在准备下载…";
+        downloadStatus = "正在准备下载…";
         downloadScreen();
         JSONObject book = openBook;
         JSONArray directory = chapters;
@@ -1354,11 +1385,13 @@ public final class MainActivity extends Activity {
                 if (target.length() == 0) throw new IOException("这本书没有可下载的已开放章节");
             }
             int first = entireBook ? 0 : current, end = entireBook ? target.length() : first + 1;
-            books.download(book, target, first, end, source, include, fullText, () -> cancelDownload, (saved, count) ->
+            int missing = books.download(book, target, first, end, source, include, fullText, () -> cancelDownload, (phase, saved, count) ->
                     ui.post(() -> {
-                        if (!destroyed && !cancelDownload) reportDownload("已保存 " + saved + " / " + count + " 章");
+                        if (!destroyed && !cancelDownload) reportDownload(phase + " · 已保存 " + saved + " / " + count + " 章");
                     }));
-            return "下载完成 · " + (end - first) + " 章" + (skipped == 0 ? "" : "；跳过需解锁的 " + skipped + " 章");
+            return (missing == 0 ? "下载完成 · " : "正文已保存 · ") + (end - first) + " 章"
+                    + (missing == 0 ? "" : "；" + missing + " 章评论未完整保存，可重试补下")
+                    + (skipped == 0 ? "" : "；跳过需解锁的 " + skipped + " 章");
         }, result -> finishDownload(cancelDownload ? "下载已停止，已保存内容可离线阅读。" : result),
                 error -> {
                     if (error instanceof Fanqie.LoginRequired) {
@@ -1462,6 +1495,28 @@ public final class MainActivity extends Activity {
         }));
     }
 
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            outsideCommentGesture = false;
+            if (commentSlot != null) {
+                int[] location = new int[2];
+                commentSlot.getLocationOnScreen(location);
+                Rect bounds = new Rect(location[0], location[1], location[0] + commentSlot.getWidth(),
+                        location[1] + commentSlot.getHeight());
+                if (!bounds.contains((int) event.getRawX(), (int) event.getRawY())) {
+                    outsideCommentGesture = true;
+                    closeComments();
+                }
+            }
+        }
+        if (outsideCommentGesture) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) outsideCommentGesture = false;
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if ("reader".equals(screen)) {
             int code = event.getKeyCode();
@@ -1509,6 +1564,7 @@ public final class MainActivity extends Activity {
         ui.removeCallbacksAndMessages(null);
         foreground.shutdownNow();
         discussion.shutdownNow();
+        prefetch.shutdownNow();
         downloads.shutdownNow();
         super.onDestroy();
     }

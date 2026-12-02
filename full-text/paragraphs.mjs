@@ -25,7 +25,7 @@ export function chapterParagraphs(markup) {
 }
 
 export function commentCounts(data) {
-  if (!data?.data || typeof data.data !== 'object' || data.item_version == null) {
+  if (!data?.data || typeof data.data !== 'object') {
     throw new Error('Missing paragraph statistics');
   }
   const groups = [];
@@ -36,20 +36,24 @@ export function commentCounts(data) {
       groups.push({ upstreamIndex: index, count });
     }
   }
-  return { itemVersion: String(data.item_version).trim() || '0', groups };
+  return { itemVersion: String(data.item_version ?? '').trim() || '0', groups };
 }
 
 export function commentPage(data, anchor, cursor, expectedText) {
   if (!Array.isArray(data?.data_list)) throw new Error('Missing paragraph comment list');
   const items = [];
+  const normalize = (text) => text.replace(/\s+/gu, ' ').trim();
+  const expected = normalize(expectedText);
+  let matched = false;
   for (const row of data.data_list) {
     const comment = row?.comment ?? row;
     const sourceText = comment?.expand?.para_src_content;
     if (comment?.expand?.comment_pos?.start_para_index == null
-        || typeof sourceText === 'string' && sourceText.trim() && sourceText.trim() !== expectedText.trim()
+        || typeof sourceText === 'string' && sourceText.trim() && normalize(sourceText) !== expected
         || Number(comment.expand.comment_pos.start_para_index) !== anchor) {
       continue;
     }
+    matched = true;
     const common = comment.common;
     const content = common?.content;
     const text = content?.text ?? common?.text;
@@ -60,8 +64,8 @@ export function commentPage(data, anchor, cursor, expectedText) {
         text: typeof text === 'string' && text.trim() ? text : '［图片］' });
     }
   }
-  if (data.data_list.length > 0 && !items.length) throw new Error('Comments do not match the paragraph');
+  if (data.data_list.length > 0 && !matched) throw new Error('Comments do not match the paragraph');
   const metadata = data.common_list_info;
-  const nextCursor = metadata?.has_more ? String(metadata.cursor ?? '') : '';
+  const nextCursor = [true, 1, '1'].includes(metadata?.has_more) ? String(metadata.cursor ?? '') : '';
   return { items, nextCursor: nextCursor === cursor ? '' : nextCursor };
 }

@@ -18,6 +18,7 @@ test('anchors come from the actual blocks, not rendered paragraph indices', () =
 test('empty upstream chapter version uses version 0 in comment requests', () => {
   assert.deepEqual(commentCounts({ item_version: '', data: { 17: { count: 12 }, 18: { count: 0 } } }),
     { itemVersion: '0', groups: [{ upstreamIndex: 17, count: 12 }] });
+  assert.deepEqual(commentCounts({ data: {} }), { itemVersion: '0', groups: [] });
 });
 
 test('filters off-paragraph comments and stops on a repeated cursor', () => {
@@ -36,4 +37,14 @@ test('filters off-paragraph comments and stops on a repeated cursor', () => {
     nextCursor: ''
   });
   assert.throws(() => commentPage(response, 18, '', '不相干的文本'), /do not match/);
+});
+
+test('a matching page with unsupported items can still have a next cursor', () => {
+  const response = {
+    data_list: [{ expand: { comment_pos: { start_para_index: 17 }, para_src_content: '同一段　文字' } }],
+    common_list_info: { has_more: '1', cursor: 'next' }
+  };
+  assert.deepEqual(commentPage(response, 17, '', '同一段 文字'), { items: [], nextCursor: 'next' });
+  response.common_list_info.has_more = '0';
+  assert.deepEqual(commentPage(response, 17, '', '同一段 文字'), { items: [], nextCursor: '' });
 });

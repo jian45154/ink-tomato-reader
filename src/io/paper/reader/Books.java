@@ -7,6 +7,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.IOException;
 import java.net.URI;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
@@ -19,15 +20,67 @@ final class Books {
     private final LruCache<String, JSONObject> recent = new LruCache<>(4);
     private final LruCache<String, CommentEntry> recentComments = new LruCache<>(4);
     private final LruCache<String, CommentEntry> commentPages = new LruCache<>(32);
+    private static final long COMMENT_FRESH = 15 * 60_000L;
+    private static final long COMMENT_STALE = 7 * 24 * 60 * 60_000L;
+    private volatile long commentBackoffUntil;
     private long nextSourceRequest;
 
     private static final class CommentEntry {
         final JSONObject value;
-        final long fetchedAt = SystemClock.elapsedRealtime();
+        final long fetchedAt;
 
-        CommentEntry(JSONObject value) {
+        CommentEntry(JSONObject value, long fetchedAt) {
             this.value = value;
+            this.fetchedAt = fetchedAt;
         }
+    }
+
+    interface CommentRequest {
+        JSONObject fetch() throws Exception;
+    }
+
+    private JSONObject cachedComment(LruCache<String, CommentEntry> memory, String kind, String book,
+                                     String key, boolean retry, CommentRequest network) throws Exception {
+        String memoryKey = kind + "|" + book + "/" + key;
+        CommentEntry cached = memory.get(memoryKey);
+        if (cached == null) {
+            try {
+                JSONObject disk = library.object(kind, book, key);
+                if (disk != null && disk.optJSONObject("value") != null) {
+                    cached = new CommentEntry(disk.getJSONObject("value"), disk.optLong("time"));
+                    memory.put(memoryKey, cached);
+                }
+            } catch (org.json.JSONException malformed) {
+                // A damaged cache entry can be fetched again.
+            }
+        }
+        long age = cached == null ? Long.MAX_VALUE : Math.max(0, System.currentTimeMillis() - cached.fetchedAt);
+        if (age < COMMENT_FRESH) return cached.value;
+        if (SystemClock.elapsedRealtime() < commentBackoffUntil) {
+            if (age < COMMENT_STALE) return cached.value;
+            throw new BuiltInText.RateLimitFailure("评论接口限流，请稍后再试");
+        }
+        JSONObject result;
+        try {
+            try {
+                result = network.fetch();
+            } catch (BuiltInText.TemporaryFailure | java.net.SocketTimeoutException temporary) {
+                if (!retry || age < COMMENT_STALE) throw temporary;
+                Thread.sleep(600);
+                result = network.fetch();
+            }
+        } catch (Exception error) {
+            if (error instanceof InterruptedException || Thread.currentThread().isInterrupted()) throw error;
+            if (error instanceof BuiltInText.RateLimitFailure) {
+                commentBackoffUntil = SystemClock.elapsedRealtime() + 30_000L;
+            }
+            if (age < COMMENT_STALE) return cached.value;
+            throw error;
+        }
+        memory.put(memoryKey, new CommentEntry(result, System.currentTimeMillis()));
+        try { library.cacheComment(kind, book, key, result); }
+        catch (Exception unavailable) { android.util.Log.w("PaperComments", "Unable to save recent comments"); }
+        return result;
     }
 
     Books(Library library, Fanqie fanqie, BuiltInText builtIn, int cachedChapters) {
@@ -43,7 +96,7 @@ final class Books {
     }
 
     interface Progress {
-        void update(int saved, int total);
+        void update(String phase, int saved, int total);
     }
 
     static JSONObject sampleBook() throws Exception {
@@ -114,7 +167,7 @@ final class Books {
     private JSONObject cachedComments(String book, String chapter, JSONObject body, String source) throws Exception {
         JSONObject stored = library.object("comments", book, chapter);
         if (stored != null && body.getString("revision").equals(stored.optString("revision"))
-                && (SAMPLE.equals(book) || source.isEmpty() || source.equals(stored.optString("source")))) return stored;
+                && (SAMPLE.equals(book) || source.equals(stored.optString("source")))) return stored;
         return null;
     }
 
@@ -133,12 +186,9 @@ final class Books {
         if (stored == null && SAMPLE.equals(book)) return sampleComments(body.getString("revision"));
         if (stored != null) return stored;
         String revision = body.getString("revision");
-        String key = source + "|" + book + "/" + chapter + "/" + revision;
-        CommentEntry cached = recentComments.get(key);
-        if (cached != null && SystemClock.elapsedRealtime() - cached.fetchedAt < 300_000) return cached.value;
-        JSONObject result = source.isEmpty() ? fanqieComments(book, chapter, body) : customComments(book, chapter, body, source);
-        recentComments.put(key, new CommentEntry(result));
-        return result;
+        String key = chapter + "/" + revision + "/" + source;
+        return cachedComment(recentComments, "recent-comment-counts", book, key, true,
+                () -> source.isEmpty() ? fanqieComments(book, chapter, body) : customComments(book, chapter, body, source));
     }
 
     private JSONObject fanqieComments(String book, String chapter, JSONObject body) throws Exception {
@@ -193,25 +243,22 @@ final class Books {
     }
 
     JSONObject commentPage(String book, String chapter, JSONObject body, JSONObject metadata, JSONObject group, String cursor,
-                           boolean save) throws Exception {
+                            boolean save) throws Exception {
+        return commentPage(book, chapter, body, metadata, group, cursor, save, true);
+    }
+
+    private JSONObject commentPage(String book, String chapter, JSONObject body, JSONObject metadata, JSONObject group,
+                                   String cursor, boolean save, boolean retry) throws Exception {
         int anchor = group.getInt("upstreamIndex");
         String version = metadata.getString("itemVersion");
         String key = chapter + "/" + metadata.getString("revision") + "/" + version + "/" + anchor + "/" + cursor;
         JSONObject stored = library.object("comment-page", book, key);
         if (stored != null) return stored;
-        CommentEntry cached = commentPages.get(book + "/" + key);
-        JSONObject result;
-        if (cached != null && SystemClock.elapsedRealtime() - cached.fetchedAt < 300_000) {
-            result = cached.value;
-        } else {
+        JSONObject result = cachedComment(commentPages, "recent-comment-pages", book, key, retry, () -> {
             paceSource();
             String text = body.getJSONArray("paragraphs").getString(group.getInt("paragraph"));
-            result = builtIn.commentPage(book, chapter, anchor, version, cursor, text);
-            if (cursor.isEmpty() && result.getJSONArray("items").length() == 0) {
-                throw new IOException("番茄暂未返回本段评论，请重试");
-            }
-            commentPages.put(book + "/" + key, new CommentEntry(result));
-        }
+            return builtIn.commentPage(book, chapter, anchor, version, cursor, text);
+        });
         if (save) library.put("comment-page", book, key, result.toString());
         return result;
     }
@@ -222,14 +269,15 @@ final class Books {
         if (groups == null) return;
         int warmed = 0;
         for (int paragraph : paragraphs) {
+            if (Thread.currentThread().isInterrupted()) return;
             for (int g = 0; g < groups.length(); g++) {
                 JSONObject group = groups.optJSONObject(g);
                 if (group == null || group.optInt("paragraph") != paragraph) continue;
                 try {
-                    commentPage(book, chapter, body, metadata, group, "", false);
-                    if (++warmed >= 4) return;
+                    commentPage(book, chapter, body, metadata, group, "", false, false);
+                    if (++warmed >= 2) return;
                 } catch (Exception offline) {
-                    // Pre-caching must never interrupt reading.
+                    return;
                 }
                 break;
             }
@@ -243,18 +291,34 @@ final class Books {
     }
 
     JSONObject chapterComments(String book, String chapter, String cursor) throws Exception {
+        return chapterComments(book, chapter, cursor, false);
+    }
+
+    private JSONObject chapterComments(String book, String chapter, String cursor, boolean save) throws Exception {
         if (SAMPLE.equals(book)) {
             return Data.object("items", new JSONArray(), "nextCursor", "", "total", 0);
         }
-        if (cursor.isEmpty()) {
+        String key = chapter + "/" + cursor;
+        JSONObject stored = library.object("chapter-comment-page", book, key);
+        if (stored != null) return stored;
+        JSONObject result;
+        try {
+            result = cachedComment(commentPages, "recent-chapter-comments", book, key, true, () -> {
+                paceSource();
+                return builtIn.chapterComments(book, chapter, cursor);
+            });
+        } catch (Exception error) {
+            if (save || !cursor.isEmpty() || error instanceof InterruptedException) throw error;
             try {
-                JSONObject stored = library.object("chapter-comments", book, chapter);
-                if (stored != null) return stored;
-            } catch (org.json.JSONException legacy) {
-                // Older builds stored a bare array; ignore it and fetch live.
+                JSONObject legacy = library.object("chapter-comments", book, chapter);
+                if (legacy != null && legacy.getJSONArray("items").length() > 0) return legacy;
+            } catch (org.json.JSONException malformed) {
+                // Legacy empty and invalid snapshots must not hide a request error.
             }
+            throw error;
         }
-        return builtIn.chapterComments(book, chapter, cursor);
+        if (save) library.put("chapter-comment-page", book, key, result.toString());
+        return result;
     }
 
     JSONArray downloadable(String book, JSONArray chapters, FullTextSource fullText) throws Exception {
@@ -272,61 +336,84 @@ final class Books {
         return available;
     }
 
-    void download(JSONObject book, JSONArray chapters, int first, int end, String source, boolean includeComments,
+    int download(JSONObject book, JSONArray chapters, int first, int end, String source, boolean includeComments,
                   FullTextSource fullText, BooleanSupplier cancelled, Progress progress) throws Exception {
         String id = book.getString("id");
-        int completed = 0;
         for (int i = first; i < end; i++) {
-            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("下载已停止");
+            checkDownload(cancelled);
             JSONObject entry = chapters.getJSONObject(i);
             String chapter = entry.getString("id");
-            JSONObject body;
-            try {
-                body = chapter(id, entry, fullText);
-            } catch (Fanqie.ChapterUnavailable error) {
-                throw new IOException(entry.getString("title") + "：" + error.getMessage(), error);
+            if (library.read("body", id, chapter) == null) {
+                try {
+                    library.saveChapter(book, chapter, chapter(id, entry, fullText));
+                } catch (Fanqie.ChapterUnavailable error) {
+                    throw new IOException(entry.getString("title") + "：" + error.getMessage(), error);
+                }
             }
-            library.saveChapter(book, chapter, body);
-            if (includeComments) {
-                if (cancelled.getAsBoolean()) throw new IOException("下载已停止");
+            progress.update("正文", i - first + 1, end - first);
+        }
+        if (!includeComments) return 0;
+        int complete = 0, consecutiveFailures = 0;
+        for (int i = first; i < end; i++) {
+            checkDownload(cancelled);
+            String chapter = chapters.getJSONObject(i).getString("id");
+            JSONObject body = library.object("body", id, chapter);
+            String version = body.getString("revision") + "/" + source;
+            boolean paragraphsSaved = downloadComments("paragraph-download", id, chapter, version, cancelled, () -> {
                 JSONObject comments = comments(id, chapter, body, source);
-                if (comments == null) throw new IOException("没有可保存的段评");
                 library.put("comments", id, chapter, comments.toString());
                 if (comments.has("itemVersion")) {
                     JSONArray groups = comments.getJSONArray("groups");
                     for (int g = 0; g < groups.length(); g++) {
                         JSONObject group = groups.getJSONObject(g);
-                        String cursor = "";
-                        for (int pageIndex = 0; pageIndex < 20; pageIndex++) {
-                            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("下载已停止");
-                            JSONObject page = commentPage(id, chapter, body, comments, group, cursor, true);
-                            String next = Data.value(page, "nextCursor");
-                            if (next.isEmpty() || next.equals(cursor)) break;
-                            cursor = next;
-                        }
+                        saveCommentPages(cancelled, cursor -> commentPage(id, chapter, body, comments, group, cursor, true));
                     }
                 }
-                JSONArray discussion = new JSONArray();
-                try {
-                    String cursor = "";
-                    for (int pageIndex = 0; pageIndex < 20; pageIndex++) {
-                        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("下载已停止");
-                        JSONObject page = chapterComments(id, chapter, cursor);
-                        JSONArray items = page.optJSONArray("items");
-                        for (int c = 0; c < items.length(); c++) discussion.put(items.getJSONObject(c));
-                        String next = Data.value(page, "nextCursor");
-                        if (next.isEmpty() || next.equals(cursor)) break;
-                        cursor = next;
-                    }
-                } catch (IOException unavailable) {
-                    if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw unavailable;
-                    // Some books have no chapter discussion area; keep the text and paragraph comments.
-                }
-                library.put("chapter-comments", id, chapter,
-                        Data.object("items", discussion, "total", discussion.length()).toString());
+            });
+            boolean chapterSaved = downloadComments("chapter-download", id, chapter, "1", cancelled,
+                    () -> saveCommentPages(cancelled, cursor -> chapterComments(id, chapter, cursor, true)));
+            if (paragraphsSaved && chapterSaved) {
+                complete++;
+                consecutiveFailures = 0;
+            } else {
+                consecutiveFailures++;
             }
-            progress.update(++completed, end - first);
+            progress.update("段评与章评", complete, end - first);
+            if (consecutiveFailures >= 3) break;
         }
+        return end - first - complete;
+    }
+
+    private interface CommentDownload { void save() throws Exception; }
+    private interface CommentPages { JSONObject fetch(String cursor) throws Exception; }
+
+    private boolean downloadComments(String kind, String book, String chapter, String version,
+                                     BooleanSupplier cancelled, CommentDownload download) throws Exception {
+        checkDownload(cancelled);
+        if (version.equals(library.read(kind, book, chapter))) return true;
+        try {
+            download.save();
+        } catch (Exception unavailable) {
+            checkDownload(cancelled);
+            android.util.Log.w("PaperComments", kind + " incomplete: " + unavailable.getClass().getSimpleName());
+            return false;
+        }
+        library.put(kind, book, chapter, version);
+        return true;
+    }
+
+    private void saveCommentPages(BooleanSupplier cancelled, CommentPages pages) throws Exception {
+        Set<String> seen = new HashSet<>();
+        String cursor = "";
+        do {
+            checkDownload(cancelled);
+            if (!seen.add(cursor)) throw new IOException("番茄重复返回评论分页位置");
+            cursor = Data.value(pages.fetch(cursor), "nextCursor");
+        } while (!cursor.isEmpty());
+    }
+
+    private void checkDownload(BooleanSupplier cancelled) throws IOException {
+        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("下载已停止");
     }
 
     private static JSONObject sampleChapter(String chapter) throws Exception {

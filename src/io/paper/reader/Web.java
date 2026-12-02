@@ -62,12 +62,17 @@ final class Web {
 
     static Response request(URI uri, CookieManager cookies, String referer, JSONObject payload, String token)
             throws IOException {
+        return request(uri, cookies, referer, payload, token, 10_000, 12_000);
+    }
+
+    static Response request(URI uri, CookieManager cookies, String referer, JSONObject payload, String token,
+                            int connectTimeout, int readTimeout) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
-            connection.setConnectTimeout(10000);
-            connection.setReadTimeout(12000);
+            connection.setConnectTimeout(connectTimeout);
+            connection.setReadTimeout(readTimeout);
             connection.setRequestProperty("User-Agent", "Mozilla/5.0");
             connection.setRequestProperty("Accept", "application/json,text/html");
             if (!token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);

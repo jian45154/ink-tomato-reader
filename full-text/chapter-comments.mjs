@@ -63,7 +63,8 @@ export function chapterDiscussion(data, cursor) {
       const text = contentText(common?.content);
       if (!text) continue;
       const id = String(row.comment.comment_id ?? '');
-      if (id && !seen.add(id)) continue;
+      if (id && seen.has(`comment:${id}`)) continue;
+      if (id) seen.add(`comment:${id}`);
       const stat = row.comment.stat ?? {};
       items.push({
         kind: '章评',
@@ -79,11 +80,12 @@ export function chapterDiscussion(data, cursor) {
     if (!entity || typeof entity !== 'object') continue;
     const common = entity.common ?? {};
     const id = String((type === '6' ? entity.topic_id : entity.post_id) ?? '');
-    if (id && !seen.add(id)) continue;
     const title = typeof common.title === 'string' ? common.title.trim() : '';
     const body = contentText(common.content);
     const text = [title, body].filter(Boolean).join('　');
     if (!text) continue;
+    if (id && seen.has(`${type}:${id}`)) continue;
+    if (id) seen.add(`${type}:${id}`);
     const stat = entity.stat ?? {};
     items.push({
       kind: type === '6' ? '话题' : '讨论',

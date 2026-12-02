@@ -85,13 +85,22 @@ final class Library extends SQLiteOpenHelper {
     }
 
     void savePendingProgress(JSONObject row) throws JSONException, IOException {
-        put("progress", row.getString("book_id"), row.getString("item_id"), row.toString());
+        String book = row.getString("book_id");
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete("entries", "kind='progress' AND book=?", new String[]{book});
+            put("progress", book, row.getString("item_id"), row.toString());
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     JSONArray pendingProgress() throws JSONException {
         JSONArray result = new JSONArray();
         try (Cursor cursor = getReadableDatabase().query("entries", new String[]{"payload"},
-                "kind='progress'", null, null, null, null)) {
+                "kind='progress'", null, null, null, "rowid ASC")) {
             while (cursor.moveToNext()) result.put(new JSONObject(cursor.getString(0)));
         }
         return result;
@@ -100,6 +109,12 @@ final class Library extends SQLiteOpenHelper {
     void clearPendingProgress(String book, String chapter) {
         getWritableDatabase().delete("entries", "kind=? AND book=? AND chapter=?",
                 new String[]{"progress", book, chapter});
+    }
+
+    void cacheComment(String kind, String book, String key, JSONObject value) throws Exception {
+        put(kind, book, key, Data.object("time", System.currentTimeMillis(), "value", value).toString());
+        getWritableDatabase().execSQL("DELETE FROM entries WHERE kind=? AND rowid NOT IN"
+                + " (SELECT rowid FROM entries WHERE kind=? ORDER BY rowid DESC LIMIT 128)", new String[]{kind, kind});
     }
 
     JSONArray aggregate(String kind, String book, String chapter) throws JSONException {

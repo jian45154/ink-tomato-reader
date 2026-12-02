@@ -11,7 +11,11 @@ async function fetchFromAndroid(url, init) {
   const payload = init.body === undefined ? null : Buffer.from(init.body).toString('base64');
   const response = JSON.parse(await globalThis.PaperSource.request(
     url, init.method || 'GET', JSON.stringify(headers), payload));
-  if (response.error) throw new Error(response.error);
+  if (response.error) {
+    const error = new Error(response.error);
+    error.retryable = response.retryable === true;
+    throw error;
+  }
   return {
     status: response.status,
     ok: response.status >= 200 && response.status < 300,
@@ -29,7 +33,7 @@ function createClient() {
 }
 
 let client = createClient();
-let canRenew = Boolean(globalThis.PaperSource.profile());
+let lastRenewal = 0;
 let pending = Promise.resolve();
 
 async function withGuest(operation) {
@@ -37,10 +41,11 @@ async function withGuest(operation) {
     return await operation(client);
   } catch (error) {
     // A previously persisted guest session can expire between app launches.
-    if (!canRenew || error.status !== 200 || !error.code ||
+    if (Date.now() - lastRenewal < 60_000 || error.status !== 200 || ![110, -1].includes(Number(error.code)) ||
+        error.message?.startsWith('响应不是 JSON') ||
         !(error.path === '/reading/reader/full/v' || error.path?.startsWith('/novel/commentapi/')
           || error.path?.startsWith('/novel/articleapi/') || error.path?.startsWith('/reading/ugc/'))) throw error;
-    canRenew = false;
+    lastRenewal = Date.now();
     if (!globalThis.PaperSource.saveProfile('')) throw error;
     client = createClient();
     return operation(client);
@@ -57,7 +62,10 @@ async function deliver(request, label, operation) {
       : status === 429 ? label + '限流，请稍后再试'
       : status >= 400 ? label + '返回 HTTP ' + status
       : label + '暂不可用：' + error.message;
-    globalThis.PaperSource.done(request, JSON.stringify({ error: message }));
+    globalThis.PaperSource.done(request, JSON.stringify({ error: message,
+      rateLimited: status === 429,
+      retryable: error.retryable === true || status === 408 || status >= 500 ||
+        error.message?.startsWith('响应不是 JSON') === true }));
   }
 }
 
@@ -94,7 +102,8 @@ globalThis.paperChapterComments = (request, bookId, chapterId, cursorValue) =>
         ['update_version_code', '74332'], ['manifest_version_code', '74332'], ['pv_player', '74332']
       ]);
       forumId = String(forum?.forum?.forum_id ?? '');
-      if (!forumId || forumId === '0') throw new Error('这本书没有章评区');
+      if (forumId === '0' || forum?.forum === null) return { items: [], nextCursor: '', total: 0 };
+      if (!forumId) throw new Error('番茄未返回章评区信息');
       forums.set(bookId, forumId);
     }
     const cursor = String(cursorValue ?? '');

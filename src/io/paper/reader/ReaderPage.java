@@ -39,6 +39,7 @@ final class ReaderPage extends FrameLayout {
     private StaticLayout layout;
     private JSONArray groups = new JSONArray();
     private int page, anchor, stateVersion;
+    private boolean opening, openAtEnd, openingTurn;
 
     ReaderPage(Context context, int fontSize, boolean bold, int contrast, Actions actions) {
         super(context);
@@ -100,20 +101,24 @@ final class ReaderPage extends FrameLayout {
             value.append("　　").append(paragraphs.optString(i));
         }
         text = value.toString();
+        if (starts.length == 0) return;
         int index = Math.max(0, Math.min(paragraph, starts.length - 1));
         int start = starts[index];
         int limit = index + 1 < starts.length ? starts[index + 1] : text.length();
-        anchor = end ? text.length() - 1 : start + Math.min(offset, limit - start - 1);
+        anchor = start + Math.max(0, Math.min(offset, limit - start - 1));
+        opening = true;
+        openAtEnd = end;
+        openingTurn = turnedPage;
         groups = new JSONArray();
-        paginate(turnedPage);
+        paginate();
     }
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
-        paginate(false);
+        paginate();
     }
 
-    private void paginate(boolean turnedPage) {
+    private void paginate() {
         int width = getWidth() - pad - gutter;
         int height = getHeight() - pad * 2;
         if (width < dp(40) || height < dp(50) || text.isEmpty()) return;
@@ -121,17 +126,22 @@ final class ReaderPage extends FrameLayout {
                 .setIncludePad(false).setLineSpacing(0, 1.28f)
                 .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
         pages.clear();
+        int target = openAtEnd ? layout.getLineCount() - 1 : layout.getLineForOffset(anchor);
         for (int line = 0; line < layout.getLineCount(); ) {
             pages.add(line);
             int next = line + 1;
             while (next < layout.getLineCount()
+                    && (openAtEnd || next != target)
                     && layout.getLineTop(next + 1) - layout.getLineTop(line) <= height) next++;
             line = next;
         }
-        int target = layout.getLineForOffset(anchor);
         page = 0;
         while (page + 1 < pages.size() && pages.get(page + 1) <= target) page++;
-        render(turnedPage);
+        if (openAtEnd) anchor = layout.getLineStart(pages.get(page));
+        boolean save = opening;
+        boolean turned = opening && openingTurn;
+        opening = openAtEnd = false;
+        render(turned, save);
     }
 
     private int endLine() {
@@ -142,7 +152,8 @@ final class ReaderPage extends FrameLayout {
         int next = page + direction;
         if (layout == null || next < 0 || next >= pages.size()) return false;
         page = next;
-        render(true);
+        anchor = layout.getLineStart(pages.get(page));
+        render(true, true);
         return true;
     }
 
@@ -176,16 +187,15 @@ final class ReaderPage extends FrameLayout {
         return positions;
     }
 
-    private void render(boolean turnedPage) {
-        anchor = layout.getLineStart(pages.get(page));
+    private void render(boolean turnedPage, boolean save) {
         int paragraph = Arrays.binarySearch(starts, anchor);
         if (paragraph < 0) paragraph = Math.max(0, -paragraph - 2);
         int end = endLine();
         int textEnd = end == layout.getLineCount() ? text.length() : layout.getLineStart(end);
-        paper.setContentDescription(text.substring(anchor, textEnd).trim());
+        paper.setContentDescription(text.substring(layout.getLineStart(pages.get(page)), textEnd).trim());
         paper.invalidate();
         renderMarkers();
-        actions.position(paragraph, anchor - starts[paragraph]);
+        if (save) actions.position(paragraph, anchor - starts[paragraph]);
         actions.changes(new Rect(0, 0, getWidth(), getHeight()), turnedPage);
     }
 

@@ -84,7 +84,11 @@ final class Fanqie {
     }
 
     private Object data(String path, CookieManager cookies, JSONObject payload) throws Exception {
-        JSONObject json = Web.json(Web.success(request(path, cookies, payload)));
+        return responseData(request(path, cookies, payload));
+    }
+
+    private Object responseData(Web.Response response) throws Exception {
+        JSONObject json = Web.json(Web.success(response));
         int code = json.optInt("code", Integer.MIN_VALUE);
         if (code != 0 && (code == -1 || code == 101108 || json.optString("message").contains("登录"))) {
             throw new LoginRequired("请重新扫码连接番茄");
@@ -204,10 +208,21 @@ final class Fanqie {
                 books.put(Data.object("id", id, "title", detail.optString("book_name", "番茄作品 " + id),
                         "author", Data.value(detail, "author"), "cloudChapter", item,
                         "cloudTitle", item.isEmpty() ? "" : Data.value(detail, "title"),
+                        "cloudOffset", position.optInt("read_progress", 0),
                         "cloudOnly", !records.containsKey(id)));
             }
         }
         return books;
+    }
+
+    JSONObject readingProgress(String session, String book) throws Exception {
+        CookieManager cookies = restore(session);
+        pace();
+        JSONArray progress = (JSONArray) responseData(Web.request(ORIGIN.resolve(PROGRESS), cookies, LOGIN,
+                null, "", 2_000, 2_000));
+        JSONObject row = byId(progress).get(book);
+        return row == null ? new JSONObject() : Data.object("chapter", Data.value(row, "item_id"),
+                "offset", Math.max(0, row.optInt("read_progress")));
     }
 
     boolean valid(String session) throws Exception {

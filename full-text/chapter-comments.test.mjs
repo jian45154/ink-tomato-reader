@@ -23,6 +23,7 @@ test('parses legacy chapter comments and discussion posts together', () => {
     ],
     common_list_info: { has_more: 1, cursor: 'next-page', total: 30 }
   };
+  data.data_list.push(data.data_list[0], data.data_list[1]);
   assert.deepEqual(chapterDiscussion(data, ''), {
     items: [
       { kind: '章评', author: '读者甲', text: '章末评论', likes: 3, replies: 1 },
