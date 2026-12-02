@@ -2,6 +2,12 @@
 
 面向汉王 M10 mini 等 Android 墨水屏设备的原生阅读器，支持 Android 9 及以上。应用内使用黑白排版、静态分页和段评分页面板。番茄书架与阅读进度双向同步；网络暂不可用时，进度会暂存并在恢复连接后重试。
 
+## 界面截图
+
+| 番茄书架 | 阅读与段评 | 番茄登录（二维码已遮盖） |
+| --- | --- | --- |
+| <img src="docs/screenshots/bookshelf.png" width="240" alt="番茄书架与本地阅读进度"> | <img src="docs/screenshots/paragraph-comments.png" width="240" alt="阅读页与同页显示的多条段评"> | <img src="docs/screenshots/fanqie-login-redacted.png" width="240" alt="番茄登录界面，二维码已遮盖"> |
+
 ## 安装和试用
 
 构建产物为 [`build/paper-reader.apk`](build/paper-reader.apk)。可传到设备上安装，或连接 ADB：
