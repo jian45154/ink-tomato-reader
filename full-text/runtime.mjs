@@ -2,6 +2,7 @@ import './quickjs-platform.mjs';
 import { FanqieClient } from 'openfanqie';
 import { chapterParagraphs, commentCounts, commentPage } from './paragraphs.mjs';
 import { chapterDiscussion } from './chapter-comments.mjs';
+import { shouldRenewGuest } from './guest-recovery.mjs';
 
 async function fetchFromAndroid(url, init) {
   const headers = { ...init.headers };
@@ -41,10 +42,7 @@ async function withGuest(operation) {
     return await operation(client);
   } catch (error) {
     // A previously persisted guest session can expire between app launches.
-    if (Date.now() - lastRenewal < 60_000 || error.status !== 200 || ![110, -1].includes(Number(error.code)) ||
-        error.message?.startsWith('响应不是 JSON') ||
-        !(error.path === '/reading/reader/full/v' || error.path?.startsWith('/novel/commentapi/')
-          || error.path?.startsWith('/novel/articleapi/') || error.path?.startsWith('/reading/ugc/'))) throw error;
+    if (!shouldRenewGuest(error, lastRenewal)) throw error;
     lastRenewal = Date.now();
     if (!globalThis.PaperSource.saveProfile('')) throw error;
     client = createClient();
