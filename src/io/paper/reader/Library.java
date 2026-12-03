@@ -129,4 +129,26 @@ final class Library extends SQLiteOpenHelper {
         }
         return result;
     }
+
+    void deleteLocalBook(String id) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.delete("entries", "book=? AND (kind IN ('body','download','comments','comment-page',"
+                        + "'chapter-comment-page','paragraph-download','chapter-download') OR (kind='directory' AND ?='1'))",
+                new String[]{id, id.startsWith("local:") ? "1" : "0"});
+    }
+
+    JSONArray weReadChapters(String account, String bookPath) throws JSONException {
+        JSONArray result = new JSONArray();
+        try (Cursor cursor = getReadableDatabase().query("entries", new String[]{"chapter", "payload"},
+                "kind='weread-chapter-text' AND book=? AND chapter GLOB ?",
+                new String[]{account, bookPath + "k*"}, null, null, "rowid ASC")) {
+            while (cursor.moveToNext()) {
+                JSONObject snapshot = new JSONObject(cursor.getString(1));
+                result.put(Data.object("id", cursor.getString(0).substring(bookPath.length() + 1),
+                        "title", snapshot.optString("title", "缓存章节 " + (result.length() + 1)),
+                        "order", snapshot.optInt("order", Integer.MAX_VALUE)));
+            }
+        }
+        return result;
+    }
 }

@@ -32,33 +32,52 @@ final class ReaderPage extends FrameLayout {
     private final View paper;
     private final FrameLayout markers;
     private final TextPaint paint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
+    private final TextPaint titlePaint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
     private final ArrayList<Integer> pages = new ArrayList<>();
     private final int pad, gutter;
+    private final int foreground, background;
     private String text = "";
+    private String chapterTitle = "";
+    private StaticLayout titleLayout;
     private int[] starts = new int[0];
     private StaticLayout layout;
     private JSONArray groups = new JSONArray();
     private int page, anchor, stateVersion;
     private boolean opening, openAtEnd, openingTurn;
+    private int firstBodyTop;
 
-    ReaderPage(Context context, int fontSize, boolean bold, int contrast, Actions actions) {
+    ReaderPage(Context context, int fontSize, boolean bold, int contrast, boolean night, Actions actions) {
         super(context);
         this.actions = actions;
         pad = dp(19);
         gutter = dp(56);
         paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSize, getResources().getDisplayMetrics()));
         paint.setTypeface(Typeface.create(Typeface.SERIF, bold ? Typeface.BOLD : Typeface.NORMAL));
-        paint.setColor(contrast == 1 ? Color.BLACK : Color.rgb(34, 34, 34));
+        foreground = night ? Color.WHITE : Color.BLACK;
+        background = night ? Color.BLACK : Color.WHITE;
+        paint.setColor(contrast == 1 ? foreground : night ? 0xffdddddd : 0xff222222);
+        titlePaint.setColor(foreground);
+        titlePaint.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
+        titlePaint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, Math.max(24, fontSize + 5),
+                getResources().getDisplayMetrics()));
         paper = new View(context) {
             @Override protected void onDraw(Canvas canvas) {
                 if (layout == null) return;
                 int top = layout.getLineTop(pages.get(page));
                 int bottom = layout.getLineTop(endLine());
+                int origin = page == 0 ? firstBodyTop : pad;
                 canvas.save();
-                canvas.clipRect(pad, pad, getWidth() - gutter, Math.min(getHeight() - pad, pad + bottom - top));
-                canvas.translate(pad, pad - top);
+                canvas.clipRect(pad, origin, getWidth() - gutter, Math.min(getHeight() - pad, origin + bottom - top));
+                canvas.translate(pad, origin - top);
                 layout.draw(canvas);
                 canvas.restore();
+                if (page == 0 && titleLayout != null) {
+                    canvas.save();
+                    canvas.clipRect(0, 0, getWidth(), firstBodyTop);
+                    canvas.translate(getWidth() / 4, getHeight() / 8);
+                    titleLayout.draw(canvas);
+                    canvas.restore();
+                }
             }
         };
         paper.setOnTouchListener(new OnTouchListener() {
@@ -92,7 +111,8 @@ final class ReaderPage extends FrameLayout {
         return Math.round(dp * getResources().getDisplayMetrics().density);
     }
 
-    void content(JSONArray paragraphs, int paragraph, int offset, boolean end, boolean turnedPage) {
+    void content(JSONArray paragraphs, String title, int paragraph, int offset, boolean end, boolean turnedPage) {
+        chapterTitle = title == null ? "" : title.trim();
         StringBuilder value = new StringBuilder();
         starts = new int[paragraphs.length()];
         for (int i = 0; i < starts.length; i++) {
@@ -125,14 +145,23 @@ final class ReaderPage extends FrameLayout {
         layout = StaticLayout.Builder.obtain(text, 0, text.length(), paint, width)
                 .setIncludePad(false).setLineSpacing(0, 1.28f)
                 .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
+        int titleWidth = getWidth() - getWidth() / 4 - pad;
+        titleLayout = chapterTitle.isEmpty() ? null : StaticLayout.Builder.obtain(chapterTitle, 0, chapterTitle.length(),
+                titlePaint, titleWidth).setIncludePad(false).setMaxLines(2)
+                .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
+        int titleBottom = titleLayout == null ? 0 : getHeight() / 8 + titleLayout.getHeight() + dp(12);
+        int latestBodyTop = getHeight() - pad - layout.getLineTop(1);
+        firstBodyTop = Math.max(pad, Math.min(latestBodyTop, Math.max(getHeight() / 4, titleBottom)));
         pages.clear();
         int target = openAtEnd ? layout.getLineCount() - 1 : layout.getLineForOffset(anchor);
         for (int line = 0; line < layout.getLineCount(); ) {
             pages.add(line);
             int next = line + 1;
+            int pageHeight = Math.max(dp(40), getHeight() - (pages.size() == 1 ? firstBodyTop : pad) - pad);
             while (next < layout.getLineCount()
                     && (openAtEnd || next != target)
-                    && layout.getLineTop(next + 1) - layout.getLineTop(line) <= height) next++;
+                    && layout.getLineTop(next + 1) - layout.getLineTop(line) <= pageHeight) next++;
             line = next;
         }
         page = 0;
@@ -212,7 +241,8 @@ final class ReaderPage extends FrameLayout {
             markers.removeAllViews();
             if (layout == null) return;
             int firstLine = pages.get(page), endLine = endLine();
-            int top = layout.getLineTop(firstLine);
+        int top = layout.getLineTop(firstLine);
+        int origin = page == 0 ? firstBodyTop : pad;
             for (int i = 0; i < groups.length(); i++) {
                 JSONObject group = groups.optJSONObject(i);
                 if (group == null || group.optInt("count") <= 0) continue;
@@ -223,19 +253,19 @@ final class ReaderPage extends FrameLayout {
                 TextView bubble = new TextView(getContext());
                 int count = group.optInt("count");
                 bubble.setText(count > 99 ? "99+" : Integer.toString(count));
-                bubble.setTextColor(Color.BLACK);
+                 bubble.setTextColor(foreground);
                 bubble.setTextSize(13);
                 bubble.setGravity(android.view.Gravity.CENTER);
                 bubble.setContentDescription("第 " + (index + 1) + " 段，" + count + " 条段评");
                 GradientDrawable shape = new GradientDrawable();
-                shape.setColor(Color.WHITE);
-                shape.setStroke(dp(1), Color.BLACK);
+                 shape.setColor(background);
+                 shape.setStroke(dp(1), foreground);
                 shape.setCornerRadius(dp(5));
                 bubble.setBackground(shape);
                 int height = Math.min(dp(30), layout.getLineTop(line + 1) - layout.getLineTop(line));
                 LayoutParams placement = new LayoutParams(dp(39), height);
                 placement.leftMargin = getWidth() - gutter + dp(7);
-                placement.topMargin = pad + layout.getLineTop(line) - top;
+                placement.topMargin = origin + layout.getLineTop(line) - top;
                 markers.addView(bubble, placement);
                 bubble.setOnClickListener(v -> actions.showComments(index));
                 bubble.setFocusable(true);

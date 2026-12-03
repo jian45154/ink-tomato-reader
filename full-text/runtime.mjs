@@ -1,6 +1,6 @@
 import './quickjs-platform.mjs';
 import { FanqieClient } from 'openfanqie';
-import { chapterParagraphs, commentCounts, commentPage } from './paragraphs.mjs';
+import { chapterParagraphs, commentCounts, commentPage, commentReplies } from './paragraphs.mjs';
 import { chapterDiscussion } from './chapter-comments.mjs';
 import { shouldRenewGuest } from './guest-recovery.mjs';
 
@@ -142,4 +142,23 @@ globalThis.paperCommentPage = (request, bookId, chapterId, anchorValue, itemVers
       business_param: { book_id: bookId, item_version: itemVersion, para_index: anchor }
     });
     return commentPage(result, anchor, cursor, expectedText);
+  });
+
+globalThis.paperCommentReplies = (request, bookId, chapterId, itemVersion, anchorValue, commentId, cursor) =>
+  queue(request, '番茄楼中楼', async (sdk) => {
+    const result = await sdk.post(`/novel/commentapi/reply/list/${commentId}/v1/`, [], {
+      comment_source: 2,
+      comment_type: 1,
+      group_type: 15,
+      count: 10,
+      cursor,
+      business_param: {
+        need_count: true,
+        book_id: bookId,
+        chapter_id: chapterId,
+        item_version: itemVersion,
+        para_index: Number(anchorValue)
+      }
+    });
+    return commentReplies(result, cursor);
   });

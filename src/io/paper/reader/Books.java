@@ -104,6 +104,7 @@ final class Books {
     }
 
     JSONArray directory(String book, boolean refresh) throws Exception {
+        if (WeRead.isNativeBook(book)) return WeRead.cachedDirectory(library, book);
         if (SAMPLE.equals(book)) {
             return new JSONArray().put(Data.object("id", "1", "title", "第一章　灯塔"))
                     .put(Data.object("id", "2", "title", "第二章　回信"));
@@ -155,6 +156,7 @@ final class Books {
     }
 
     JSONObject readChapter(String book, JSONObject chapter, String session, FullTextSource source) throws Exception {
+        if (WeRead.isNativeBook(book)) return WeRead.cachedBody(library, book, chapter);
         try {
             return chapter(book, chapter, source);
         } catch (Fanqie.ChapterUnavailable error) {
@@ -245,6 +247,23 @@ final class Books {
     JSONObject commentPage(String book, String chapter, JSONObject body, JSONObject metadata, JSONObject group, String cursor,
                             boolean save) throws Exception {
         return commentPage(book, chapter, body, metadata, group, cursor, save, true);
+    }
+
+    JSONObject commentReplies(String book, String chapter, JSONObject metadata, JSONObject group,
+                              String commentId, String cursor) throws Exception {
+        if (commentId == null || !commentId.matches("[0-9]{1,32}")) {
+            throw new IOException("番茄评论编号无效");
+        }
+        String key = chapter + "/" + metadata.getString("revision") + "/reply/" + commentId + "/" + cursor;
+        JSONObject stored = library.object("comment-page", book, key);
+        if (stored != null) return stored;
+        JSONObject result = cachedComment(commentPages, "recent-comment-pages", book, key, true, () -> {
+            paceSource();
+            return builtIn.commentReplies(book, chapter, group.getInt("upstreamIndex"),
+                    metadata.getString("itemVersion"), commentId, cursor);
+        });
+        library.put("comment-page", book, key, result.toString());
+        return result;
     }
 
     private JSONObject commentPage(String book, String chapter, JSONObject body, JSONObject metadata, JSONObject group,

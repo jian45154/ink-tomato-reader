@@ -95,6 +95,11 @@ final class BuiltInText {
         return invoke("paperCommentPage", book, chapter, Integer.toString(anchor), version, cursor, expectedText);
     }
 
+    JSONObject commentReplies(String book, String chapter, int anchor, String version, String commentId,
+                              String cursor) throws Exception {
+        return invoke("paperCommentReplies", book, chapter, version, Integer.toString(anchor), commentId, cursor);
+    }
+
     JSONObject chapterComments(String book, String chapter, String cursor) throws Exception {
         return invoke("paperChapterComments", book, chapter, cursor);
     }
@@ -243,7 +248,8 @@ final class BuiltInText {
                     || ("/reading/crypt/registerkey".equals(path) && "POST".equals(method))
                     || ("/reading/ugc/forum/desc/v1/".equals(path) && "GET".equals(method))
                     || (path.matches("/novel/commentapi/idea/list/[0-9]{1,24}/v1/") && "GET".equals(method))
-                    || (path.matches("/novel/commentapi/comment/list/[0-9]{1,24}/v1/") && "POST".equals(method))
+                     || (path.matches("/novel/commentapi/comment/list/[0-9]{1,24}/v1/") && "POST".equals(method))
+                     || (path.matches("/novel/commentapi/reply/list/[0-9]{1,32}/v1/") && "POST".equals(method))
                     || ("/novel/articleapi/feed/v1/".equals(path) && "POST".equals(method));
         }
         if (!allowed || !"https".equals(uri.getScheme()) || uri.getUserInfo() != null

@@ -205,10 +205,14 @@ final class Fanqie {
                 JSONObject position = positions.getOrDefault(id, new JSONObject());
                 String item = Data.value(position, "item_id");
                 if ("0".equals(item)) item = "";
+                int creationStatus = detail.optInt("creation_status", Integer.MIN_VALUE);
+                String updateStatus = creationStatus == 0 ? "已完结"
+                        : creationStatus == 1 ? "更新中" : creationStatus == 4 ? "已断更" : "";
                 books.put(Data.object("id", id, "title", detail.optString("book_name", "番茄作品 " + id),
                         "author", Data.value(detail, "author"), "cloudChapter", item,
                         "cloudTitle", item.isEmpty() ? "" : Data.value(detail, "title"),
                         "cloudOffset", position.optInt("read_progress", 0),
+                        "updateStatus", updateStatus,
                         "cloudOnly", !records.containsKey(id)));
             }
         }

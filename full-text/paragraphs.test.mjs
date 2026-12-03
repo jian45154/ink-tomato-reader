@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chapterParagraphs, commentCounts, commentPage } from './paragraphs.mjs';
+import { chapterParagraphs, commentCounts, commentPage, commentReplies } from './paragraphs.mjs';
 
 test('anchors come from the actual blocks, not rendered paragraph indices', () => {
   const chapter = chapterParagraphs(`
@@ -24,6 +24,8 @@ test('empty upstream chapter version uses version 0 in comment requests', () => 
 test('filters off-paragraph comments and stops on a repeated cursor', () => {
   function row(index, quote) {
     return { comment: {
+      comment_id: '12345',
+      stat: { reply_count: 3 },
       common: { content: { text: '一条评论' }, user_info: { base_info: { user_name: '读者甲' } } },
       expand: { comment_pos: { start_para_index: index }, para_src_content: quote }
     } };
@@ -33,10 +35,21 @@ test('filters off-paragraph comments and stops on a repeated cursor', () => {
     common_list_info: { has_more: true, cursor: '12' }
   };
   assert.deepEqual(commentPage(response, 17, '12', '正文'), {
-    items: [{ author: '读者甲', text: '一条评论' }],
+    items: [{ author: '读者甲', text: '一条评论', commentId: '12345', replies: 3 }],
     nextCursor: ''
   });
   assert.throws(() => commentPage(response, 18, '', '不相干的文本'), /do not match/);
+});
+
+test('parses paginated second-level paragraph replies', () => {
+  assert.deepEqual(commentReplies({
+    reply_list: [{ Common: { content: { text: '回复正文' }, user_info: { base_info: { user_name: '读者乙' } } } }],
+    comment_list_info: { total: 7, has_more: true, cursor: 'next' }
+  }, ''), {
+    items: [{ author: '读者乙', text: '回复正文', replies: 0 }],
+    total: 7,
+    nextCursor: 'next'
+  });
 });
 
 test('a matching page with unsupported items can still have a next cursor', () => {
