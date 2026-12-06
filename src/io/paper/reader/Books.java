@@ -254,7 +254,7 @@ final class Books {
         if (commentId == null || !commentId.matches("[0-9]{1,32}")) {
             throw new IOException("番茄评论编号无效");
         }
-        String key = chapter + "/" + metadata.getString("revision") + "/reply/" + commentId + "/" + cursor;
+        String key = chapter + "/" + metadata.getString("revision") + "/reply-v2/" + commentId + "/" + cursor;
         JSONObject stored = library.object("comment-page", book, key);
         if (stored != null) return stored;
         JSONObject result = cachedComment(commentPages, "recent-comment-pages", book, key, true, () -> {

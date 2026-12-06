@@ -3,6 +3,7 @@ import { FanqieClient } from 'openfanqie';
 import { chapterParagraphs, commentCounts, commentPage, commentReplies } from './paragraphs.mjs';
 import { chapterDiscussion } from './chapter-comments.mjs';
 import { shouldRenewGuest } from './guest-recovery.mjs';
+import { paragraphReplyRequest } from './reply-request.mjs';
 
 async function fetchFromAndroid(url, init) {
   const headers = { ...init.headers };
@@ -146,19 +147,7 @@ globalThis.paperCommentPage = (request, bookId, chapterId, anchorValue, itemVers
 
 globalThis.paperCommentReplies = (request, bookId, chapterId, itemVersion, anchorValue, commentId, cursor) =>
   queue(request, '番茄楼中楼', async (sdk) => {
-    const result = await sdk.post(`/novel/commentapi/reply/list/${commentId}/v1/`, [], {
-      comment_source: 2,
-      comment_type: 1,
-      group_type: 15,
-      count: 10,
-      cursor,
-      business_param: {
-        need_count: true,
-        book_id: bookId,
-        chapter_id: chapterId,
-        item_version: itemVersion,
-        para_index: Number(anchorValue)
-      }
-    });
+    const query = paragraphReplyRequest(commentId, cursor);
+    const result = await sdk.post(query.path, query.query, query.body);
     return commentReplies(result, cursor);
   });

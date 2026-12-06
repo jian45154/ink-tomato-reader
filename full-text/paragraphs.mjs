@@ -73,7 +73,8 @@ export function commentPage(data, anchor, cursor, expectedText) {
 }
 
 export function commentReplies(data, cursor) {
-  const list = data?.reply_list ?? data?.data_list;
+  const payload = data?.reply_list || data?.data_list ? data : data?.data ?? data;
+  const list = payload?.reply_list ?? payload?.data_list;
   if (!Array.isArray(list)) throw new Error('Missing paragraph reply list');
   const items = [];
   for (const row of list) {
@@ -90,12 +91,16 @@ export function commentReplies(data, cursor) {
       });
     }
   }
-  const info = data.comment_list_info ?? data.common_list_info ?? {};
+  const info = payload.comment_list_info ?? payload.common_list_info ?? {};
   const more = info.has_more === true || info.has_more === 1 || info.has_more === '1';
   const nextCursor = more ? String(info.cursor ?? '') : '';
+  const total = Number(info.total ?? info.total_count ?? payload.total) || items.length;
+  if (list.length === 0 && total > 0) {
+    throw new Error(`Paragraph reply list is empty (total=${total})`);
+  }
   return {
     items,
-    total: Number(info.total ?? info.total_count ?? data.total) || items.length,
+    total,
     nextCursor: nextCursor === String(cursor ?? '') ? '' : nextCursor
   };
 }

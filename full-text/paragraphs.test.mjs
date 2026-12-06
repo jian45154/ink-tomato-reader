@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chapterParagraphs, commentCounts, commentPage, commentReplies } from './paragraphs.mjs';
+import { paragraphReplyRequest } from './reply-request.mjs';
 
 test('anchors come from the actual blocks, not rendered paragraph indices', () => {
   const chapter = chapterParagraphs(`
@@ -50,6 +51,38 @@ test('parses paginated second-level paragraph replies', () => {
     total: 7,
     nextCursor: 'next'
   });
+});
+
+test('parses reply lists wrapped in data and rejects an empty filtered response', () => {
+  assert.deepEqual(commentReplies({
+    data: {
+      reply_list: [{ common: { content: { text: '包装层中的回复' } } }],
+      comment_list_info: { total: 1 }
+    }
+  }, ''), {
+    items: [{ author: '读者', text: '包装层中的回复', replies: 0 }],
+    total: 1,
+    nextCursor: ''
+  });
+  assert.throws(() => commentReplies({
+    reply_list: [],
+    comment_list_info: { total: 5 }
+  }, ''), /reply list is empty/);
+});
+
+test('requests paragraph replies with the reply API source and cursor', () => {
+  assert.deepEqual(paragraphReplyRequest('12345', 'next'), {
+    path: '/novel/commentapi/reply/list/12345/v1/',
+    query: [['compliance_status', '0']],
+    body: {
+      comment_source: 5,
+      comment_type: 1,
+      group_type: 15,
+      count: 10,
+      cursor: 'next'
+    }
+  });
+  assert.throws(() => paragraphReplyRequest('../12345'), /Invalid paragraph comment ID/);
 });
 
 test('a matching page with unsupported items can still have a next cursor', () => {
