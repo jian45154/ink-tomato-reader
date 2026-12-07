@@ -26,6 +26,18 @@ adb install --no-incremental -r build/paper-reader.apk
 
 **微信读书功能尚未完成开发，不应视为可正常使用。** 扫码登录、API Key 自动获取和官方 API 同步均未通过真实账号完整验收；正文获取也只是实验性逐章捕获，**不会自动遍历全书**。在侧栏「微信读书 · Beta」中可以尝试登录和同步。点书名时，纸页只打开已有正文缓存；书目上的「⇩」进入微信读书网页，手动打开章节后使用「验证章节缓存」尝试捕获。原生阅读进度尚未回传微信读书。
 
+## 安装更新与 APK 签名
+
+以后发布的 APK 必须持续使用**同一把发布签名密钥**，且每次发布都必须递增 `AndroidManifest.xml` 中的 `versionCode`。满足这两项时，Android 可直接覆盖安装 APK（例如 `adb install -r build/paper-reader.apk`），并保留应用数据；不要卸载应用或更换密钥。
+
+本仓库不保存发布密钥或密码。首次构建前，将 `release-signing.env.example` 复制到 `${XDG_CONFIG_HOME:-$HOME/.config}/paper-reader/release-signing.env`，填入独立的强密码并设为仅当前用户可读（`chmod 600`）。`build.sh` 首次运行会在同一配置目录创建持久发布密钥。**备份该密钥和密码至加密的离线位置；一旦丢失，后续 APK 将无法覆盖更新。严禁将密钥、密码或本地 `release-signing.env` 上传到 GitHub。**
+
+`v0.4.4` 是一次性签名迁移版：早期 Release 使用的签名密钥无法找回，因此安装此版本前仍须卸载旧版（会清除本机应用数据）；安装后请勿再卸载升级，后续同签名的 APK 可直接覆盖更新。
+
+## 许可证
+
+纸页原创代码以 **GNU GPL-3.0-only** 授权，完整条款见 [`LICENSE`](LICENSE)；APK 侧栏的「开源许可」也可查看许可证全文。本项目版权归 jian45154 及贡献者所有。第三方依赖仍以各自许可证授权，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 和 `third_party/`。
+
 从网页目录切换到具体章节，再点顶部「验证章节缓存」。正文和首批章评分别显示结果，成功时会从本机数据库读回核对。画布章节参考 [weread-exporter](https://github.com/drunkdream/weread-exporter) 的思路，尝试读取网页绘制时传入的文字；没有捕获到正文或未返回章评数组时，会分别显示未缓存。正文缓存可以用纸页阅读，章评缓存尚未接入原生阅读页。
 
 部分书籍的番茄网页版只公开前 10 章。纸页会在网页版未开放正文时使用内置完整正文源，在线翻页和下载共用这一来源。内置书源在设备上运行，无需另开服务器，也不向正文源传送番茄书架账号会话。如果番茄正文接口因匿名设备档案失效返回非 JSON 响应，应用会重建匿名设备档案并自动重试；这与扫码登录状态相互独立。明确需要解锁的章节仍受番茄权限约束。
@@ -102,7 +114,11 @@ Linux 构建依赖 JDK 17、Android SDK Platform 34、Build Tools 34.0.0、NDK 2
 ```sh
 export JAVA_HOME=/path/to/jdk-17
 export ANDROID_SDK_ROOT=/path/to/android-sdk
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/paper-reader"
+cp release-signing.env.example "${XDG_CONFIG_HOME:-$HOME/.config}/paper-reader/release-signing.env"
+chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/paper-reader/release-signing.env"
+# 编辑 signing.env，设置强密码，然后：
 ./build.sh
 ```
 
-`build.sh` 签署测试 APK，默认密钥为 `~/.android/debug.keystore`，也可通过 `PAPER_DEBUG_KEYSTORE` 指定。覆盖安装需使用和原包相同的签名。
+发布 APK 使用固定发布密钥签名。示例配置支持通过 `PAPER_RELEASE_KEYSTORE` 和 `PAPER_RELEASE_KEY_ALIAS` 指定密钥位置与别名；密码只从本机配置文件或环境变量读取。CI 发布必须通过安全的密钥存储提供同一密钥和密码，绝不能重新生成签名密钥。

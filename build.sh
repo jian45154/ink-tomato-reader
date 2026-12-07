@@ -9,11 +9,34 @@ ndk="${ANDROID_NDK_HOME:-$sdk/ndk/27.2.12479018}"
 compiler="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 jdk="${JAVA_HOME:+$JAVA_HOME/bin/}"
 out="$PWD/build"
+signing_config="${PAPER_RELEASE_SIGNING_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/paper-reader/release-signing.env}"
+if [[ ! -f "$signing_config" ]]; then
+    printf 'Missing release signing config: %s\nCopy release-signing.env.example there and set a strong password.\n' \
+        "$signing_config" >&2
+    exit 1
+fi
+config_mode="$(stat -c '%a' "$signing_config")"
+if (( (8#$config_mode & 077) != 0 )); then
+    printf 'Signing config permissions are too open: %s (run chmod 600)\n' "$signing_config" >&2
+    exit 1
+fi
+# The local, mode-600 config is trusted shell input and must never be committed.
+# shellcheck source=/dev/null
+source "$signing_config"
+key="${PAPER_RELEASE_KEYSTORE:-${XDG_CONFIG_HOME:-$HOME/.config}/paper-reader/paper-reader-release.p12}"
+key_alias="${PAPER_RELEASE_KEY_ALIAS:-paper-reader-release}"
+store_password="${PAPER_RELEASE_STORE_PASSWORD:-}"
+key_password="${PAPER_RELEASE_KEY_PASSWORD:-$store_password}"
+if [[ -z "$store_password" || -z "$key_password" ]]; then
+    printf 'Release signing passwords are missing from %s\n' "$signing_config" >&2
+    exit 1
+fi
 mkdir -p "$out"
 work="$(mktemp -d "$out/.work.XXXXXX")"
 trap 'rm -r -- "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/assets" "$work/gen"
 cp -R assets/. "$work/assets/"
+cp LICENSE "$work/assets/GPL-3.0.txt"
 npm --prefix full-text ci --ignore-scripts --no-audit --no-fund
 node full-text/build.mjs "$work/assets/full-text.js"
 for dependency in openfanqie buffer base64-js ieee754; do
@@ -50,13 +73,37 @@ cp "$work/resources.apk" "$work/unsigned.apk"
 (cd "$work/dex" && "${jdk}jar" uf "$work/unsigned.apk" classes.dex)
 (cd "$work" && "${jdk}jar" uf unsigned.apk lib)
 "$tools/zipalign" -f 4 "$work/unsigned.apk" "$work/aligned.apk"
-key="${PAPER_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
 if [[ ! -f "$key" ]]; then
+    if [[ -f "${key}.paper-reader-cert-sha256" ]]; then
+        printf 'Release keystore is missing; restore the original signing key from backup: %s\n' "$key" >&2
+        exit 1
+    fi
     mkdir -p "$(dirname "$key")"
-    "${jdk}keytool" -genkeypair -keystore "$key" -storepass android -keypass android \
-        -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+    chmod 700 "$(dirname "$key")"
+    (
+        umask 077
+        "${jdk}keytool" -genkeypair -storetype PKCS12 -keystore "$key" \
+            -storepass "$store_password" -keypass "$key_password" \
+            -alias "$key_alias" -keyalg RSA -keysize 3072 -validity 10000 \
+            -dname 'CN=Paper Reader Release,O=Paper Reader,C=US'
+    )
 fi
-"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --ks-key-alias androiddebugkey \
+chmod 600 "$key"
+key_fingerprint="$("${jdk}keytool" -exportcert -alias "$key_alias" -keystore "$key" \
+    -storepass "$store_password" | sha256sum | cut -d ' ' -f 1)"
+fingerprint_file="${key}.paper-reader-cert-sha256"
+if [[ -f "$fingerprint_file" ]]; then
+    expected_fingerprint="$(<"$fingerprint_file")"
+    if [[ "$key_fingerprint" != "$expected_fingerprint" ]]; then
+        printf 'Release signing certificate changed. Restore the original keystore; refusing to create an incompatible APK.\n' >&2
+        exit 1
+    fi
+else
+    printf '%s\n' "$key_fingerprint" > "$fingerprint_file"
+    chmod 600 "$fingerprint_file"
+fi
+"$tools/apksigner" sign --ks "$key" --ks-pass "pass:$store_password" \
+    --ks-key-alias "$key_alias" --key-pass "pass:$key_password" \
     --out "$work/paper-reader.apk" "$work/aligned.apk"
 "$tools/apksigner" verify "$work/paper-reader.apk"
 mv "$work/paper-reader.apk" "$out/paper-reader.apk"

@@ -1,2 +1,7 @@
 /build/
 /full-text/node_modules/
+/release-signing.env
+*.jks
+*.keystore
+*.p12
+*.paper-reader-cert-sha256

@@ -291,6 +291,7 @@ public final class MainActivity extends Activity {
         sidebarAction(menu, "微信读书 · Beta", "weread-shelf", this::weReadShelf);
         sidebarAction(menu, "本地书籍", "local-shelf", () -> shelf(true));
         sidebarAction(menu, "设置", "settings", this::settings);
+        sidebarAction(menu, "开源许可", "open-source-license", this::showOpenSourceLicense);
         ScrollView sidebar = scroller(menu);
         pageScroll = null;
         sidebar.setVisibility(sidebarExpanded ? View.VISIBLE : View.GONE);
@@ -460,6 +461,28 @@ public final class MainActivity extends Activity {
 
     private void sidebarAction(LinearLayout menu, String title, String page, Runnable action) {
         menu.addView(action(title, page.equals(screen), action), new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void showOpenSourceLicense() {
+        try (java.io.InputStream input = getAssets().open("GPL-3.0.txt")) {
+            String license = Web.read(input);
+            String notice = "版权所有 © 2026 jian45154 及贡献者。\n"
+                    + "本程序按 GNU GPL 第 3 版授权，不提供任何保证。\n"
+                    + "许可证副本见下文；源代码和第三方组件许可证可在项目仓库中查看。\n\n"
+                    + license;
+            TextView text = text(notice, 13);
+            text.setTextIsSelectable(true);
+            text.setPadding(dp(14), dp(10), dp(14), dp(10));
+            ScrollView content = new ScrollView(this);
+            content.addView(text);
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("开源许可 · GPL-3.0")
+                    .setView(content)
+                    .setPositiveButton("关闭", null)
+                    .show();
+        } catch (IOException error) {
+            status("许可证文本无法读取：" + errorMessage(error));
+        }
     }
 
     private void weReadShelf() {
